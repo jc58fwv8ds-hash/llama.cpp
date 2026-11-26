@@ -1690,6 +1690,22 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w_s) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // appllama (M5): in prompt reading, hand the matmul F16 activations instead of F32. ggml-metal's tensor-op matmul
+    // reads the activations straight from memory for every 64-row weight tile; as F32 that is twice the bytes and the
+    // tile walk falls out of cache (ub 2048: 119 t/s, ub 256: 164 t/s on Saluki). Only for types with an _f16 kernel.
+    static const bool act_f16 = [] { const char * e = getenv("APPLLAMA_ACT_F16"); return e && strcmp(e, "0") != 0; }();
+    if (act_f16 && cur_mm->type == GGML_TYPE_F32 && cur_mm->ne[1] >= 32) {
+        switch (w->type) {
+            case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+            case GGML_TYPE_F16:
+                cur_mm = ggml_cast(ctx0, cur_mm, GGML_TYPE_F16);
+                break;
+            default:
+                break;
+        }
+    }
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
 
     if (prec_policy) {

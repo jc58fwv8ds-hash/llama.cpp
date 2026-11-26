@@ -105,9 +105,18 @@ kernel void kernel_mul_mm(
                     SA_4x4 temp_a;
                     dequantize_func(row_ptr + block_idx, il, temp_a);
 
-                    FOR_UNROLL (short i = 0; i < 16; i++) {
-                        // Zero-pad A for K positions beyond valid range (handles partial K iterations)
-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
+                    if (k_pos + 16 <= K) {
+                        // appllama (M5): four aligned 4-wide threadgroup stores instead of 16 scalar ones
+                        // (row*N_MM_NK_TOTAL + k_base is a multiple of 16 elements)
+                        threadgroup SA * dst = sa + row * N_MM_NK_TOTAL + k_base;
+                        FOR_UNROLL (short r = 0; r < 4; r++) {
+                            *((threadgroup vec<SA, 4> *)(dst + 4*r)) = (vec<SA, 4>) temp_a[r];
+                        }
+                    } else {
+                        FOR_UNROLL (short i = 0; i < 16; i++) {
+                            // Zero-pad A for K positions beyond valid range (handles partial K iterations)
+                            sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
+                        }
                     }
                 }
             } else {
