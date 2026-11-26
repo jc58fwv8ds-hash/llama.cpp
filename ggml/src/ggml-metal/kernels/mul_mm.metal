@@ -1025,3 +1025,189 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_nl,  2,     dequantize_iq4_nl,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  half, half2x4>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_tq2_0,   QK_NL, dequantize_tq2_0,   float,  float4x4,  half, half2x4>;
+
+// ============================================================================
+// appllama (M5): int8 tensor-op matmul for quantized weights x F32 activations.
+// Weights: dequantized per tile and requantized to int8 with one scale per row (over all of K, computed by
+// kernel_appl_rowscale); activations: int8 with one scale per token (kernel_appl_quant_act). The int8 product is
+// summed over all of K in int32 on the matrix units and scaled once at the end, the form that reaches ~26-29 TOPS on
+// the 10-core M5 (int8 peak 32.8) where F16 tiles stay at 8-9 TFLOPS.
+// ============================================================================
+#ifdef GGML_METAL_HAS_TENSOR
+
+#ifndef APPL_DBG
+#define APPL_DBG 0
+#endif
+#ifndef APPL_DIRECT
+#define APPL_DIRECT 1
+#endif
+
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_appl_rowscale(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device       float * sw,
+        constant     int   & nseg,
+        uint2  tg   [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort2 ntg2 [[threads_per_threadgroup]],
+        ushort sgi  [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    // one threadgroup per (row, K segment): sw[row*nseg + seg]
+    threadgroup float part[32];
+    const ushort ntg = ntg2.x;
+    const int K = args.ne00, row = tg.x, seg = tg.y, L = K / nseg;
+    device const block_q * rp = (device const block_q *)(srcA + args.nb01 * row);
+    float mx = 0.0f;
+    for (int c = seg*L/16 + tid; c < (seg+1)*L/16; c += ntg) {
+        float4x4 v;
+        dequantize_func(rp + c / nl, c % nl, v);
+        for (short r = 0; r < 4; r++) mx = max(mx, max(max(fabs(v[r][0]), fabs(v[r][1])), max(fabs(v[r][2]), fabs(v[r][3]))));
+    }
+    mx = simd_max(mx);
+    if (lane == 0) part[sgi] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0) {
+        float v = lane < (ntg + 31) / 32 ? part[lane] : 0.0f;
+        v = simd_max(v);
+        if (lane == 0) sw[row*nseg + seg] = v > 0.0f ? v / 127.0f : 1.0f;
+    }
+}
+
+// one threadgroup per (padded token row, K segment): int8 codes and sb[n*nseg + seg]
+kernel void kernel_appl_quant_act(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcB,
+        device     int8_t * bq,
+        device      float * sb,
+        constant      int & nseg,
+        uint2  tg   [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort2 ntg2 [[threads_per_threadgroup]],
+        ushort sgi  [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[32];
+    threadgroup float shared_scale;
+    const ushort ntg = ntg2.x;
+    const int K = args.ne00, N = args.ne1, n = tg.x, seg = tg.y, L = K / nseg, k0 = seg*L;
+    device int8_t * out = bq + (size_t) n * K;
+    if (n >= N) {
+        for (int k = k0 + tid*4; k < k0 + L; k += ntg*4) *((device char4 *)(out + k)) = char4(0);
+        if (tid == 0) sb[n*nseg + seg] = 0.0f;
+        return;
+    }
+    device const float * x = (device const float *)(srcB + args.nb11 * n);
+    float mx = 0.0f;
+    for (int k = k0 + tid*4; k < k0 + L; k += ntg*4) { float4 v = *((device const float4 *)(x + k)); mx = max(mx, max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w)))); }
+    mx = simd_max(mx);
+    if (lane == 0) part[sgi] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float v = 0.0f;
+        for (short i = 0; i < (ntg + 31) / 32; i++) v = max(v, part[i]);
+        shared_scale = v > 0.0f ? v / 127.0f : 1.0f;
+        sb[n*nseg + seg] = shared_scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = 1.0f / shared_scale;
+    for (int k = k0 + tid*4; k < k0 + L; k += ntg*4) {
+        float4 v = *((device const float4 *)(x + k)) * inv;
+        *((device char4 *)(out + k)) = char4(clamp(rint(v), -127.0f, 127.0f));
+    }
+}
+
+// tile: NRB=128 tokens x NRA=64 weight rows, K stepped by KS; K split into nseg segments, each summed in int32 on the
+// matrix units and added in float with its own weight-row and token scales
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_appl_mul_mm_i8(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char  * srcA,
+        device const int8_t * bq,
+        device const float * sw,
+        device const float * sb,
+        device       char  * dst,
+        constant       int & nseg,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int NRB = 128, NRA = 64, KS = 128, NSG = 4;
+    const int K = args.ne00, M = args.ne0, N = args.ne1, L = K / nseg;
+    const int Npad = (N + NRB - 1) / NRB * NRB;
+    const int ra = tgpig.y * NRA, rb = tgpig.x * NRB;
+    threadgroup int8_t * sa  = (threadgroup int8_t *) shmem;            // [NRA][KS]
+    threadgroup float  * isw = (threadgroup float *)(shmem + NRA*KS);   // [NRA] inverse row scales of the segment
+    threadgroup float  * tsw = isw + NRA;                               // [NRA] row scales of the segment
+    threadgroup float  * tsb = tsw + NRA;                               // [NRB] token scales of the segment
+
+    auto tA = tensor(sa, dextents<int32_t, 2>(KS, NRA));
+    auto tB = tensor((device int8_t *) bq, dextents<int32_t, 2>(K, Npad));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, KS, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<NSG>> mm;
+    auto sB0 = tB.slice<KS, NRB>(0, rb);
+    auto cT  = mm.get_destination_cooperative_tensor<decltype(sB0), decltype(tA), int32_t>();
+    // float sums per element of cT, in this thread's registers (a float cooperative tensor need not share cT's layout)
+    constexpr int CAP = 256;
+    float acc[CAP];
+    for (int e = 0; e < CAP; e++) acc[e] = 0.0f;
+
+    for (int seg = 0; seg < nseg; seg++) {
+        if (tiitg < NRA) { const float w = sw[(ra + tiitg)*nseg + seg]; tsw[tiitg] = w; isw[tiitg] = 1.0f / w; }
+        for (int t = tiitg; t < NRB; t += NSG*32) tsb[t] = sb[(rb + t)*nseg + seg];
+        for (ushort e = 0; e < cT.get_capacity(); e++) if (cT.is_valid_element(e)) cT[e] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k0 = seg*L; k0 < (seg+1)*L; k0 += KS) {
+            for (int w = tiitg; w < NRA * (KS/16); w += NSG*32) {
+                const int row = w / (KS/16), kc = w % (KS/16);
+                const int kpos = k0 + kc*16;
+                device const block_q * rp = (device const block_q *)(srcA + args.nb01 * (ra + row));
+                float4x4 v;
+                dequantize_func(rp + kpos / (16*nl), (kpos/16) % nl, v);
+                const float s = isw[row];
+                threadgroup char4 * d4 = (threadgroup char4 *)(sa + row*KS + kc*16);
+                FOR_UNROLL (short r = 0; r < 4; r++) d4[r] = char4(clamp(rint(v[r] * s), -127.0f, 127.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sB = tB.slice<KS, NRB>(k0, rb);
+            mm.run(sB, tA, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (ushort e = 0; e < cT.get_capacity() && e < CAP; e++) {
+            if (!cT.is_valid_element(e)) continue;
+            auto i = cT.get_multidimensional_index(e);
+            acc[e] += (float) cT[e] * tsw[i[0]] * tsb[i[1]];
+            if (APPL_DBG == 1) acc[e] = (float) cT[e];
+            if (APPL_DBG == 2) acc[e] = tsw[i[0]] * 1000.0f;
+            if (APPL_DBG == 3) acc[e] = tsb[i[1]] * 1000.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float * D = (device float *) dst;
+    for (ushort e = 0; e < cT.get_capacity() && e < CAP; e++) {
+        if (!cT.is_valid_element(e)) continue;
+        auto i = cT.get_multidimensional_index(e);
+        const int m = ra + i[0], n = rb + i[1];
+        if (n < N && m < M) D[(size_t) n * M + m] = APPL_DIRECT && nseg == 1 ? (float) cT[e] * sw[m] * sb[n] : acc[e];
+    }
+
+}
+
+#define APPL_I8(T, BLOCK, NL, DEQ) \
+template [[host_name("kernel_appl_rowscale_" #T)]] kernel void kernel_appl_rowscale<BLOCK, NL, DEQ>( \
+    constant ggml_metal_kargs_mul_mm &, device const char *, device float *, constant int &, uint2, ushort, ushort2, ushort, ushort); \
+template [[host_name("kernel_appl_mul_mm_i8_" #T)]] kernel void kernel_appl_mul_mm_i8<BLOCK, NL, DEQ>( \
+    constant ggml_metal_kargs_mul_mm &, device const char *, device const int8_t *, device const float *, device const float *, device char *, constant int &, threadgroup char *, uint3, ushort);
+
+APPL_I8(iq2_xxs, block_iq2_xxs, QK_NL, dequantize_iq2_xxs)
+APPL_I8(iq2_xs,  block_iq2_xs,  QK_NL, dequantize_iq2_xs)
+APPL_I8(iq2_s,   block_iq2_s,   QK_NL, dequantize_iq2_s)
+APPL_I8(iq3_xxs, block_iq3_xxs, QK_NL, dequantize_iq3_xxs)
+APPL_I8(iq3_s,   block_iq3_s,   QK_NL, dequantize_iq3_s)
+APPL_I8(iq1_s,   block_iq1_s,   QK_NL, dequantize_iq1_s)
+APPL_I8(iq1_m,   block_iq1_m,   QK_NL, dequantize_iq1_m)
+APPL_I8(iq4_xs,  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
+APPL_I8(q2_K,    block_q2_K,    QK_NL, dequantize_q2_K)
+APPL_I8(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K)
+APPL_I8(q8_0,    block_q8_0,    2,     dequantize_q8_0)
+
+#endif // GGML_METAL_HAS_TENSOR (appllama int8)

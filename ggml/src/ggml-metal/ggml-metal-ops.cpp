@@ -1,3 +1,4 @@
+#include <string>
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -2727,6 +2728,63 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+
+// appllama (M5) int8 path: quantized weights x F32 activations in prompt reading
+static bool appl_i8_enabled() {
+    static const bool on = [] { const char * e = getenv("APPLLAMA_MM_I8"); return e && strcmp(e, "0") != 0; }();
+    return on;
+}
+
+static bool appl_i8_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q2_K: case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int appl_i8_nseg(int64_t K) {
+    static const int want = [] { const char * e = getenv("APPLLAMA_I8_SEG"); return e ? atoi(e) : 1; }();
+    int n = want > 0 ? want : 1;
+    while (n > 1 && (K % (128*n) != 0)) n--;   // segments are whole K steps
+    return n;
+}
+
+static bool appl_i8_applies(const ggml_tensor * op) {
+    if (!appl_i8_enabled() || op->op != GGML_OP_MUL_MAT) return false;
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (!a || !b) return false;
+    static const char * only = getenv("APPLLAMA_I8_ONLY");   // diagnosis: weight-name substrings, comma separated
+    if (only && *only) {
+        bool hit = false;
+        std::string list(only);
+        size_t p0 = 0;
+        while (p0 <= list.size()) {
+            size_t p1 = list.find(',', p0); if (p1 == std::string::npos) p1 = list.size();
+            std::string part = list.substr(p0, p1 - p0);
+            if (!part.empty() && strstr(a->name, part.c_str())) { hit = true; break; }
+            p0 = p1 + 1;
+        }
+        if (!hit) return false;
+    }
+    return appl_i8_type(a->type) && b->type == GGML_TYPE_F32 &&
+        a->ne[0] % 128 == 0 && a->ne[1] % 64 == 0 && b->ne[1] >= 64 &&
+        a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+        ggml_is_contiguous(a) && b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0;
+}
+
+size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
+    if (!appl_i8_applies(op)) return 0;
+    const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
+    const int64_t Npad = (N + 127) / 128 * 128;
+    const int64_t S = appl_i8_nseg(K);
+    return GGML_PAD(M*S*sizeof(float), 16) + GGML_PAD(Npad*S*sizeof(float), 16) + GGML_PAD(Npad*K, 16);
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2860,6 +2918,60 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + r0ptg - 1)/r0ptg), ((ne11 + r1ptg - 1)/r1ptg), ne12*ne13, 32, nsg, 1);
+    } else if (props_dev->has_tensor && appl_i8_applies(op)) {
+        const int64_t K = ne00, M = ne01, N = ne11;
+        const int64_t Npad = (N + 127) / 128 * 128;
+        ggml_metal_kargs_mul_mm args = {
+            /*.ne00 =*/ ne00, /*.ne02 =*/ ne02, /*.nb01 =*/ nb01, /*.nb02 =*/ nb02, /*.nb03 =*/ nb03,
+            /*.ne12 =*/ ne12, /*.nb10 =*/ nb10, /*.nb11 =*/ nb11, /*.nb12 =*/ nb12, /*.nb13 =*/ nb13,
+            /*.ne0  =*/ ne0,  /*.ne1  =*/ ne1,  /*.r2   =*/ r2,   /*.r3   =*/ r3,
+        };
+        ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+        ggml_metal_buffer_id bid_sw = bid_dst;  bid_sw.offs += ggml_nbytes(op);
+        int32_t nseg = appl_i8_nseg(K);
+        ggml_metal_buffer_id bid_sb = bid_sw;   bid_sb.offs += GGML_PAD(M*nseg*sizeof(float), 16);
+        ggml_metal_buffer_id bid_bq = bid_sb;   bid_bq.offs += GGML_PAD(Npad*nseg*sizeof(float), 16);
+
+        char name[128];
+        snprintf(name, sizeof(name), "kernel_appl_rowscale_%s", ggml_type_name(op->src[0]->type));
+        auto p_rs = ggml_metal_library_get_pipeline(lib, name);
+        if (!p_rs.pipeline) p_rs = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        auto p_qa = ggml_metal_library_get_pipeline(lib, "kernel_appl_quant_act");
+        if (!p_qa.pipeline) p_qa = ggml_metal_library_compile_pipeline(lib, "kernel_appl_quant_act", "kernel_appl_quant_act", nullptr);
+        snprintf(name, sizeof(name), "kernel_appl_mul_mm_i8_%s", ggml_type_name(op->src[0]->type));
+        auto p_mm = ggml_metal_library_get_pipeline(lib, name);
+        if (!p_mm.pipeline) p_mm = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+
+        // row scales of the weight
+        ggml_metal_encoder_set_pipeline(enc, p_rs);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_sw, 2);
+        ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 3);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, M, nseg, 1, 256, 1, 1);
+        // int8 activations and their scales (padded rows are zero)
+        ggml_metal_encoder_set_pipeline(enc, p_qa);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_bq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_sb, 3);
+        ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 4);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float) + 16, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, Npad, nseg, 1, 256, 1, 1);
+        // the product reads what the two passes above wrote: ggml-metal runs dispatches concurrently
+        ggml_metal_encoder_memory_barrier(enc);
+        // the int8 product
+        ggml_metal_encoder_set_pipeline(enc, p_mm);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_bq, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_sw, 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_sb, 4);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
+        ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 6);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 64*128 + (64 + 64 + 128)*sizeof(float), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, Npad/128, M/64, 1, 128, 1, 1);
     } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
         //GGML_LOG_INFO("matrix: ne00 = %6d, ne01 = %6d, ne02 = %6d, ne11 = %6d, ne12 = %6d\n", ne00, ne01, ne02, ne11, ne12);
 
