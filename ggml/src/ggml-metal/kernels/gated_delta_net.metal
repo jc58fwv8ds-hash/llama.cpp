@@ -262,3 +262,89 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+// appllama (M5): prompt-reading scan of the gated delta rule with the token stream staged in threadgroup memory.
+// One threadgroup: 16 rows of one value head's 128 x 128 state (fp32, in registers). A row is shared by 8 lanes, each
+// owning 16 key columns, so a dot product over the key dimension is 16 FMAs and 3 shuffle steps (the original kernel:
+// 32 lanes x 4 columns, 5 steps). Blocks of AL_GDN_TB tokens of q, k (128 each), v (the group's 16 rows), gate and beta
+// are loaded once per threadgroup into threadgroup memory, so the per-token dependent chain reads no device memory
+// (the original reads q and k from device memory per token in every one of a head's 128 rows).
+// Only the plain case: S_v = 128, scalar gate (G == 1), no state snapshots (K == 1).
+#define AL_GDN_ROWS 16
+#define AL_GDN_TB   16
+kernel void kernel_gated_delta_net_appl(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device       char * dst_fuse,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sgi   [[simdgroup_index_in_threadgroup]]) {
+    constexpr int D = 128;
+    threadgroup float tq[AL_GDN_TB][D];
+    threadgroup float tk[AL_GDN_TB][D];
+    threadgroup float tv[AL_GDN_TB][AL_GDN_ROWS];
+    threadgroup float tg[AL_GDN_TB];
+    threadgroup float tb[AL_GDN_TB];
+
+    const uint i23 = tgpig.z, i21 = tgpig.y;
+    const uint row0 = tgpig.x * AL_GDN_ROWS;
+    const uint lrow = sgi * 4 + lane / 8;          // 4 simdgroups x 4 rows
+    const uint col0 = (lane % 8) * 16;             // 8 lanes per row x 16 columns
+    const uint i20 = row0 + lrow;
+    const uint i01 = i21 % args.ne01, i11 = i21 % args.ne11;
+    const float scale = 1.0f / sqrt((float) D);
+
+    device const float * s_ptr = (device const float *) s + ((i23*args.ne21 + i21)*D*D + i20*D);
+    float ls[16];
+    FOR_UNROLL (short j = 0; j < 16; j++) ls[j] = s_ptr[col0 + j];
+
+    device const float * q_base = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
+    device const float * k_base = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
+    device const float * v_base = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
+    device const float * b_base = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
+    device const float * g_base = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21);
+    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*D + i20;
+
+    const int T = args.ne22;
+    for (int t0 = 0; t0 < T; t0 += AL_GDN_TB) {
+        const int n = min(AL_GDN_TB, T - t0);
+        // stage the block (128 threads)
+        for (int e = tid; e < n * D; e += 128) {
+            const int t = e / D, c = e % D;
+            tq[t][c] = q_base[(t0 + t)*args.ns02 + c];
+            tk[t][c] = k_base[(t0 + t)*args.ns12 + c];
+        }
+        for (int e = tid; e < n * AL_GDN_ROWS; e += 128) {
+            const int t = e / AL_GDN_ROWS, r = e % AL_GDN_ROWS;
+            tv[t][r] = v_base[(t0 + t)*args.ns22 + row0 + r];
+        }
+        if (tid < n) { tg[tid] = exp(g_base[(t0 + tid)*args.ne21]); tb[tid] = b_base[(t0 + tid)*args.ne21]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int t = 0; t < n; t++) {
+            const float ge = tg[t];
+            float sk = 0.0f;
+            FOR_UNROLL (short j = 0; j < 16; j++) { ls[j] *= ge; sk += ls[j] * tk[t][col0 + j]; }
+            sk += simd_shuffle_xor(sk, 4); sk += simd_shuffle_xor(sk, 2); sk += simd_shuffle_xor(sk, 1);
+            const float d = (tv[t][lrow] - sk) * tb[t];
+            float y = 0.0f;
+            FOR_UNROLL (short j = 0; j < 16; j++) { ls[j] += tk[t][col0 + j] * d; y += ls[j] * tq[t][col0 + j]; }
+            y += simd_shuffle_xor(y, 4); y += simd_shuffle_xor(y, 2); y += simd_shuffle_xor(y, 1);
+            if ((lane % 8) == 0) dst_attn[(t0 + t)*args.ne21*D] = y * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const bool fused = args.nb_out > 0;
+    const uint attn_size = args.ne22 * args.ne21 * D * args.ne23;
+    device float * state_out = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
+    device float * dst_state = state_out + (i23*args.ne21 + i21)*D*D + i20*D;
+    FOR_UNROLL (short j = 0; j < 16; j++) dst_state[col0 + j] = ls[j];
+}

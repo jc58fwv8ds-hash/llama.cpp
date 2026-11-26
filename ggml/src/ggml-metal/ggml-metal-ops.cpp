@@ -2146,6 +2146,15 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb_out =*/ nb_out,
     };
 
+    // appllama: the staged scan for prompt reading (S_v 128, scalar gate, no snapshots); APPLLAMA_GDN=0 keeps the original
+    static const bool appl_gdn = [] { const char * e = getenv("APPLLAMA_GDN"); return !e || strcmp(e, "0") != 0; }();
+    const bool use_appl = appl_gdn && op->src[2]->ne[0] == 128 && op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 &&
+        op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[2] >= 16;
+    if (use_appl) {
+        pipeline = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_appl");
+        if (!pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_appl", "kernel_gated_delta_net_appl", nullptr);
+    }
+
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), ida++); // q
@@ -2156,6 +2165,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst (attn)
     ggml_metal_encoder_set_buffer  (enc, bid_out,                              ida++); // state_out
+
+    if (use_appl) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, 128/16, op->src[2]->ne[1], op->src[2]->ne[3], 128, 1, 1);
+        return n_fuse;
+    }
 
     const int nsg = pipeline.nsg;
 
@@ -2943,6 +2957,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         if (!p_mm.pipeline) p_mm = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 
         // row scales of the weight
+        static const bool skip_rs = getenv("APPLLAMA_I8_SKIP_RS") != nullptr;   // timing diagnosis only (wrong output)
+        if (!skip_rs) {
         ggml_metal_encoder_set_pipeline(enc, p_rs);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
@@ -2950,6 +2966,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 3);
         ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, M, nseg, 1, 256, 1, 1);
+        }
         // int8 activations and their scales (padded rows are zero)
         ggml_metal_encoder_set_pipeline(enc, p_qa);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3345,7 +3362,26 @@ static bool ggml_metal_op_flash_attn_ext_use_kv_f16(const ggml_tensor * op) {
     }
 }
 
+static bool ggml_metal_op_flash_attn_ext_use_tensor_impl(const ggml_tensor * op, bool has_tensor);
+
+// appllama: APPLLAMA_FA_TENSOR_OFF=1 forces the simdgroup kernel (A/B); APPLLAMA_FA_LOG=1 prints each decision once
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
+    static const bool off = getenv("APPLLAMA_FA_TENSOR_OFF") != nullptr;
+    static const bool log = getenv("APPLLAMA_FA_LOG") != nullptr;
+    const bool r = !off && ggml_metal_op_flash_attn_ext_use_tensor_impl(op, has_tensor);
+    if (log) {
+        static int printed = 0;
+        if (printed++ < 4) {
+            GGML_LOG_INFO("appllama FA: q[%lld,%lld,%lld] k[%lld,%lld,%lld] k type %s -> %s\n",
+                (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[2],
+                (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1], (long long) op->src[1]->ne[2],
+                ggml_type_name(op->src[1]->type), r ? "tensor (matrix units)" : "simdgroup");
+        }
+    }
+    return r;
+}
+
+static bool ggml_metal_op_flash_attn_ext_use_tensor_impl(const ggml_tensor * op, bool has_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     if (!has_tensor || ggml_metal_op_flash_attn_ext_use_vec(op)) {
