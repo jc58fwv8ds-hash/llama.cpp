@@ -1,4 +1,7 @@
 #include "models.h"
+#ifdef APPLLAMA_ANE_AVAILABLE
+#include "../appllama-ane-graph.h"
+#endif
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -466,6 +469,42 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     // Qwen3.5 does not use MoE FFN
     GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
+
+#ifdef APPLLAMA_ANE_AVAILABLE
+    // appllama (M5): in prompt reading, the last intermediate channels go to the Neural Engine (started before the
+    // GPU's share, joined after it) and the GPU runs the rest - the two run at the same time.
+    {
+        const auto & L = model.layers[il];
+        const int n_ff_l = (int) L.ffn_gate->ne[1];
+        const int C = appllama::ane_share_channels(n_ff_l, (int) cur->ne[1]);
+        if (C > 0 && !L.ffn_up_s && !L.ffn_gate_s && !L.ffn_down_s && il < (int) hparams.n_layer() &&
+            cur->type == GGML_TYPE_F32 && (!loras || loras->empty())) {
+            std::vector<appllama::ffn_tensors> all;
+            for (int i = 0; i < (int) hparams.n_layer(); i++) {
+                all.push_back({ model.layers[i].ffn_gate, model.layers[i].ffn_up, model.layers[i].ffn_down });
+            }
+            appllama::ane_ffn * a = appllama::ane_for_model(&model, (int) n_embd, n_ff_l, C, (int) hparams.n_layer(), all);
+            appllama::layer_ud * ud = a ? appllama::ane_layer_ud(&model, il) : nullptr;
+            if (ud) {
+                ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                ggml_tensor * started = appllama::ane_start(ctx0, x, ud);
+                ggml_build_forward_expand(gf, started);
+                const int Cg = n_ff_l - C;
+                ggml_tensor * wg = ggml_view_2d(ctx0, L.ffn_gate, L.ffn_gate->ne[0], Cg, L.ffn_gate->nb[1], 0);
+                ggml_tensor * wu = ggml_view_2d(ctx0, L.ffn_up,   L.ffn_up->ne[0],   Cg, L.ffn_up->nb[1],   0);
+                ggml_tensor * wd = ggml_view_2d(ctx0, L.ffn_down, Cg, L.ffn_down->ne[1], L.ffn_down->nb[1], 0);
+                ggml_tensor * g = build_lora_mm(wg, x, nullptr);
+                ggml_tensor * u = build_lora_mm(wu, x, nullptr);
+                ggml_tensor * h = ggml_swiglu_split(ctx0, g, u);
+                ggml_tensor * dg = build_lora_mm(wd, h, nullptr);
+                ggml_tensor * joined = appllama::ane_join(ctx0, started, (int) n_embd, (int) x->ne[1], ud);
+                cur = ggml_add(ctx0, dg, joined);
+                cb(cur, "ffn_out", il);
+                return cur;
+            }
+        }
+    }
+#endif
 
     cur = build_ffn(cur,
         model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,

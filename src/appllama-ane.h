@@ -1,0 +1,30 @@
+#pragma once
+// appllama (M5): a slice of a dense SwiGLU FFN run on the Neural Engine, in parallel with the GPU's share.
+// The ANE takes the last `channels` intermediate channels: y[R, H] = (silu(x Wg_s^T) * (x Wu_s^T)) Wd_s^T, with the
+// slice's weights kept as int8 (one scale per row) in IOSurfaces and x, y as fp16. One program per row bucket.
+#include <cstdint>
+#include <vector>
+
+struct ggml_tensor;
+
+namespace appllama {
+
+struct ane_ffn;
+
+// nullptr when the Neural Engine client cannot be used here (the GPU path then runs alone).
+ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer);
+void      ane_ffn_free(ane_ffn * a);
+
+// int8 rows of the slice of one layer, from F32 rows: gate/up [channels][n_embd], down [n_embd][channels].
+bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down);
+bool ane_ffn_ready(const ane_ffn * a);
+bool ane_ffn_has_layer(const ane_ffn * a, int il);
+
+// Starts the layer's slice on x (F32 [rows][n_embd]); join waits for it and writes F32 [rows][n_embd].
+void ane_ffn_start(ane_ffn * a, int il, const float * x, int rows, int64_t x_row_stride);
+bool ane_ffn_join(ane_ffn * a, int il, float * y, int rows, int64_t y_row_stride);
+
+// diagnostics: evaluations, their total milliseconds, and failures
+void ane_ffn_stats(const ane_ffn * a, int64_t * evals, double * ms, int64_t * failures);
+
+} // namespace appllama

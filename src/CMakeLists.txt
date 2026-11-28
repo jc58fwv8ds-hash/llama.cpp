@@ -72,6 +72,15 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# appllama (M5): Neural Engine FFN slice
+if (APPLE)
+    target_sources(llama PRIVATE appllama-ane.mm appllama-ane-graph.cpp)
+    set_source_files_properties(appllama-ane.mm appllama-ane-graph.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    set_source_files_properties(appllama-ane.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(llama PRIVATE "-framework Foundation" "-framework IOSurface")
+    target_compile_definitions(llama PRIVATE APPLLAMA_ANE_AVAILABLE=1)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

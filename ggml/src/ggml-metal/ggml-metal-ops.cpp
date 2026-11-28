@@ -2788,7 +2788,7 @@ static bool appl_i8_applies(const ggml_tensor * op) {
     return appl_i8_type(a->type) && b->type == GGML_TYPE_F32 &&
         a->ne[0] % 128 == 0 && a->ne[1] % 64 == 0 && b->ne[1] >= 64 &&
         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
-        ggml_is_contiguous(a) && b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0;
+        a->nb[0] == ggml_type_size(a->type) && b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0;  // rows may be strided (a K-slice view)
 }
 
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {

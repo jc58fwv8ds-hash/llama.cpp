@@ -1,0 +1,127 @@
+// appllama (M5): graph side of the Neural Engine FFN slice - which channels it takes, the int8 weights of its slice
+// (dequantized from the model's tensors once), and the custom ops that start it before the GPU's share and join it after.
+#include "appllama-ane-graph.h"
+#include "appllama-ane.h"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace appllama {
+
+int ane_share_channels(int n_ff, int n_tokens) {
+    static const double share = [] { const char * e = getenv("APPLLAMA_ANE"); return e ? atof(e) : 0.0; }();
+    static const int min_rows = [] { const char * e = getenv("APPLLAMA_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
+    if (share <= 0.0 || n_tokens < min_rows || n_tokens > 1024) return 0;
+    const double f = share >= 1.0 ? 1.0 / 3.0 : share;     // APPLLAMA_ANE=1 means the default third
+    int c = (int) (n_ff * f) / 256 * 256;
+    return c >= 256 && c < n_ff ? c : 0;
+}
+
+static void dequant_rows(const ggml_tensor * t, int row0, int rows, int col0, int cols, float * out) {
+    const auto * tr = ggml_get_type_traits(t->type);
+    const int64_t ne0 = t->ne[0];
+    const size_t row_bytes = t->nb[1];
+    const int nthreads = 8;
+    std::vector<std::thread> th;
+    for (int w = 0; w < nthreads; w++) th.emplace_back([&, w] {
+        std::vector<uint8_t> raw(row_bytes);
+        std::vector<float> full(ne0);
+        for (int r = w; r < rows; r += nthreads) {
+            ggml_backend_tensor_get(t, raw.data(), (size_t) (row0 + r) * row_bytes, row_bytes);
+            if (t->type == GGML_TYPE_F32) memcpy(full.data(), raw.data(), ne0 * sizeof(float));
+            else tr->to_float(raw.data(), full.data(), ne0);
+            memcpy(out + (int64_t) r * cols, full.data() + col0, cols * sizeof(float));
+        }
+    });
+    for (auto & x : th) x.join();
+}
+
+struct model_ane { ane_ffn * a = nullptr; bool tried = false; std::vector<layer_ud> uds; std::vector<bool> have; };
+static std::mutex g_mu;
+static std::map<const void *, model_ane> g_models;
+
+ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int n_layer,
+                        const std::vector<ffn_tensors> & layers) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    model_ane & m = g_models[model_key];
+    if (m.tried) return m.a;
+    // the weights are uploaded after the context's first (reserve) graph: wait for them, the GPU runs alone till then
+    for (const auto & t : layers) {
+        if (t.gate && t.gate->buffer && !t.gate->data) return nullptr;
+    }
+    m.tried = true;
+    ane_ffn * a = ane_ffn_create(n_embd, n_ff, C, n_layer);
+    if (!a) { fprintf(stderr, "appllama ANE: the Neural Engine client is unavailable; the GPU runs the FFN alone\n"); return nullptr; }
+    const int g0 = n_ff - C;
+    std::vector<float> gate((size_t) C * n_embd), up((size_t) C * n_embd), down((size_t) n_embd * C);
+    for (int il = 0; il < n_layer; il++) {
+        const ffn_tensors & t = layers[il];
+        if (!t.gate || !t.up || !t.down || !t.gate->data || !t.up->data || !t.down->data ||
+            !t.gate->buffer || !t.up->buffer || !t.down->buffer) {   // not loaded (e.g. an MTP layer)
+            if (getenv("APPLLAMA_ANE_DEBUG")) fprintf(stderr, "appllama ANE: layer %d skipped (gate %p data %p buffer %p)\n", il, (void *) t.gate, t.gate ? t.gate->data : nullptr, t.gate ? (void *) t.gate->buffer : nullptr);
+            continue;
+        }
+        dequant_rows(t.gate, g0, C, 0, n_embd, gate.data());
+        dequant_rows(t.up,   g0, C, 0, n_embd, up.data());
+        dequant_rows(t.down, 0, n_embd, g0, C, down.data());
+        ane_ffn_set_layer(a, il, gate.data(), up.data(), down.data());
+    }
+    if (!ane_ffn_ready(a)) {
+        fprintf(stderr, "appllama ANE: programs did not load; the GPU runs the FFN alone\n");
+        ane_ffn_free(a);
+        return nullptr;
+    }
+    fprintf(stderr, "appllama ANE: FFN channels %d..%d of %d on the Neural Engine, %d layers\n", g0, n_ff, n_ff, n_layer);
+    m.a = a;
+    m.uds.resize(n_layer);
+    for (int il = 0; il < n_layer; il++) m.uds[il] = { a, il };
+    m.have.resize(n_layer);
+    for (int il = 0; il < n_layer; il++) m.have[il] = ane_ffn_has_layer(a, il);
+    return a;
+}
+
+layer_ud * ane_layer_ud(const void * model_key, int il) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_models.find(model_key);
+    if (it == g_models.end() || !it->second.a || il >= (int) it->second.have.size() || !it->second.have[il]) return nullptr;
+    return &it->second.uds[il];
+}
+
+static void start_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
+    (void) dst; (void) nth;
+    if (ith != 0) return;
+    auto * u = (layer_ud *) ud;
+    const ggml_tensor * x = dst->src[0];
+    ane_ffn_start(u->a, u->il, (const float *) x->data, (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)));
+}
+
+static void join_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
+    (void) nth;
+    if (ith != 0) return;
+    auto * u = (layer_ud *) ud;
+    if (!ane_ffn_join(u->a, u->il, (float *) dst->data, (int) dst->ne[1], (int64_t) (dst->nb[1] / sizeof(float)))) {
+        fprintf(stderr, "appllama ANE: layer %d slice failed; its share is missing from this batch\n", u->il);
+        GGML_ABORT("appllama ANE slice failed");
+    }
+}
+
+ggml_tensor * ane_start(ggml_context * ctx, ggml_tensor * x, layer_ud * ud) {
+    ggml_tensor * args[1] = { x };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 1, start_cb, 1, ud);
+}
+
+ggml_tensor * ane_join(ggml_context * ctx, ggml_tensor * started, int n_embd, int n_tokens, layer_ud * ud) {
+    ggml_tensor * args[1] = { started };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, 1, join_cb, 1, ud);
+}
+
+} // namespace appllama
