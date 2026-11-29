@@ -2149,7 +2149,21 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            // appllama (APPLLAMA_NGRAM_LONGEST, default on): the longest matching suffix first (16, 12, 8, 6, 4, 3 tokens,
+            // down to the configured size), as suffix decoding does - a longer match predicts its continuation better
+            static const bool longest = !getenv("APPLLAMA_NGRAM_LONGEST") || atoi(getenv("APPLLAMA_NGRAM_LONGEST")) != 0;
+            if (longest) {
+                dp.result->clear();
+                for (int n : { 16, 12, 8, 6, 4, 3 }) {
+                    if (n < (int) params.size_n) break;
+                    common_ngram_simple_config c = config;
+                    c.size_ngram = (uint16_t) n;
+                    *dp.result = common_ngram_simple_draft(c, *dp.prompt, dp.id_last);
+                    if (!dp.result->empty()) break;
+                }
+            } else {
+                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            }
             static const bool adapt = getenv("APPLLAMA_NGRAM_ADAPT") && atoi(getenv("APPLLAMA_NGRAM_ADAPT")) != 0;   // off: 47.7 vs 45.2 tok/s on the set
             if (adapt && !dp.result->empty()) {
                 if (ema.size() < n_seq) ema.assign(n_seq, 12.0);
