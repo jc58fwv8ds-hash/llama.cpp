@@ -41,6 +41,7 @@ namespace appllama {
 
 static const unsigned kQos = 25;
 static const int kBuckets[] = { 256, 512, 1024 };
+static const int kConstRows = 1024;   // const mode: the one row count programs are built for
 
 struct surf {
     IOSurfaceRef s = nullptr;
@@ -71,7 +72,42 @@ static std::string btype(const surf & s, uint32_t rows) {
 }
 static std::string f16c(double v) { char t[48]; snprintf(t, sizeof t, "fp16(%a)", v); return t; }
 
-struct layer_w { surf wg, wu, wd, sg, su, sd; bool set = false; };
+struct layer_w { surf wg, wu, wd, sg, su, sd; bool set = false; std::string blob; };   // blob: const mode weights.bin
+
+// APPLLAMA_ANE_CONST (default on): each layer's slice weights are constants of its own programs (int8 with a per-row
+// scale, constexpr_blockwise_shift_scale) instead of inputs. With the weights as inputs the Neural Engine re-read
+// them for every tile of rows (time proportional to their bytes: fp16 weights took twice as long); as constants the
+// compiler keeps them on the fixed side. Measured on M5 (5120 x 5632, 1024 rows): 23.7 -> 15.1 ms, 7.5 -> 11.7 TFLOPS.
+static bool const_mode() { static const bool v = !getenv("APPLLAMA_ANE_CONST") || atoi(getenv("APPLLAMA_ANE_CONST")) != 0; return v; }
+
+// MIL weight blob file: a 64-byte header (count, version 2), then per blob a 64-byte record (0xDEADBEEF, type, size,
+// data offset) and its data, each record 64-byte aligned. Types: 1 fp16, 4 int8.
+struct blobs {
+    std::vector<uint8_t> f;
+    uint32_t n = 0;
+    blobs() { f.assign(64, 0); }
+    uint64_t add(const void * data, uint64_t size, uint32_t type) {
+        const uint64_t rec = f.size();
+        f.resize(rec + 64, 0);
+        const uint32_t sent = 0xDEADBEEF; memcpy(&f[rec], &sent, 4); memcpy(&f[rec + 4], &type, 4);
+        memcpy(&f[rec + 8], &size, 8); const uint64_t off = rec + 64; memcpy(&f[rec + 16], &off, 8);
+        f.insert(f.end(), (const uint8_t *) data, (const uint8_t *) data + size);
+        f.resize((f.size() + 63) / 64 * 64, 0);
+        n++; memcpy(&f[0], &n, 4); const uint32_t ver = 2; memcpy(&f[4], &ver, 4);
+        return rec;
+    }
+};
+
+static void quant_rows(const float * src, int rows, int cols, int64_t stride, std::vector<int8_t> & q, std::vector<_Float16> & sc) {
+    q.resize((size_t) rows * cols); sc.resize(rows);
+    for (int r = 0; r < rows; r++) {
+        const float * row = src + (int64_t) r * stride;
+        float mx = 0.0f; for (int c = 0; c < cols; c++) mx = std::max(mx, std::fabs(row[c]));
+        const float s = mx > 0.0f ? mx / 127.0f : 1.0f, inv = 1.0f / s;
+        for (int c = 0; c < cols; c++) q[(size_t) r * cols + c] = (int8_t) std::lrint(std::max(-127.0f, std::min(127.0f, row[c] * inv)));
+        sc[r] = (_Float16) s;
+    }
+}
 
 struct program {
     id model = nil;
@@ -91,6 +127,9 @@ struct ane_ffn {
     std::vector<program> progs;      // one per row bucket
     std::vector<std::vector<id>> requests;   // [bucket][layer]
     std::vector<std::vector<id>> requests2;  // the same on x2 / y2
+    std::vector<std::vector<id>> cmodels;    // const mode: [bucket][layer] programs with the layer's weights inside
+    struct cw { uint64_t g, sg, u, su, d, sd; };
+    std::vector<cw> cofs;                    // const mode: blob offsets per layer
     dispatch_queue_t queue = nullptr;
     dispatch_semaphore_t done = nullptr;
     std::atomic<bool> ok{true};
@@ -217,6 +256,22 @@ static void fill_scales(surf & s, const std::vector<_Float16> & v) {
 bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down) {
     layer_w & w = a->layers[il];
     const int H = a->n_embd, C = a->C;
+    if (const_mode()) {
+        std::vector<int8_t> q; std::vector<_Float16> sc;
+        blobs b; ane_ffn::cw o;
+        quant_rows(gate, C, H, H, q, sc); o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1);
+        quant_rows(up,   C, H, H, q, sc); o.u = b.add(q.data(), q.size(), 4); o.su = b.add(sc.data(), sc.size()*2, 1);
+        quant_rows(down, H, C, C, q, sc); o.d = b.add(q.data(), q.size(), 4); o.sd = b.add(sc.data(), sc.size()*2, 1);
+        NSString * dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"appllama-anec-%d-%d-%d-%d", getpid(), H, C, il]];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString * path = [dir stringByAppendingPathComponent:@"weights.bin"];
+        [[NSData dataWithBytesNoCopy:b.f.data() length:b.f.size() freeWhenDone:NO] writeToFile:path atomically:NO];
+        w.blob = path.UTF8String;
+        if ((int) a->cofs.size() < (int) a->layers.size()) a->cofs.resize(a->layers.size());
+        a->cofs[il] = o;
+        w.set = true;
+        return true;
+    }
     w.wg = make_surf(C, H, true); w.wu = make_surf(C, H, true); w.wd = make_surf(H, C, true);
     w.sg = make_surf(1, C, false); w.su = make_surf(1, C, false); w.sd = make_surf(1, H, false);
     std::vector<_Float16> sc;
@@ -227,10 +282,93 @@ bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up
     return true;
 }
 
+static id build_const_program(ane_ffn * a, int il, int rows, program & pr) {
+    const uint32_t H = a->n_embd, C = a->C;
+    const auto & o = a->cofs[il];
+    auto S = [](uint64_t v) { return std::to_string(v); };
+    auto t2 = [&](uint32_t r, uint32_t c) { return "tensor<fp16, [" + S(r) + ", " + S(c) + "]>"; };
+    auto cw = [&](const char * nm, uint32_t r, uint32_t c, uint64_t o8, uint64_t os) {
+        return t2(r, c) + " " + nm + " = constexpr_blockwise_shift_scale(data = tensor<int8, [" + S(r) + ", " + S(c) +
+               "]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(o8) + "))), scale = tensor<fp16, [" + S(r) +
+               ", 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(os) + "))))[name = string(\"" + nm + "\")]";
+    };
+    std::string B;
+    auto line = [&](const std::string & t) { B += "        " + t + ";\n"; };
+    line("tensor<fp16, " + dims(rows, H) + "> x_t = tensor_buffer_to_tensor<ios17>(input = x)");
+    line(t2(rows, H) + " x2 = reshape(x = x_t, shape = tensor<int32, [2]>([" + S(rows) + ", " + S(H) + "]))");
+    line(cw("wg", C, H, o.g, o.sg)); line(cw("wu", C, H, o.u, o.su)); line(cw("wd", H, C, o.d, o.sd));
+    line(t2(rows, C) + " g = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wg)");
+    line(t2(rows, C) + " u = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wu)");
+    line(t2(rows, C) + " sg = silu(x = g)");
+    line(t2(rows, C) + " h = mul(x = sg, y = u)");
+    line(t2(rows, H) + " d = matmul(transpose_x = bool(false), transpose_y = bool(true), x = h, y = wd)");
+    line("tensor<fp16, " + dims(rows, H) + "> d4 = reshape(x = d, shape = tensor<int32, [4]>([1, 1, " + S(rows) + ", " + S(H) + "]))");
+    line(btype(a->y, rows) + " y = tensor_to_tensor_buffer<ios17>(input = d4, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + strides_of(a->y, rows) + "))");
+    const std::string mil = "program(1.3)\n{\n    func main<ios18>(" + btype(a->x, rows) + " x) {\n" + B + "    } -> (y);\n}\n";
+    NSString * wpath = @(a->layers[il].blob.c_str());
+    NSString * dir = [[wpath stringByDeletingLastPathComponent] stringByAppendingPathComponent:[NSString stringWithFormat:@"r%d", rows]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSData dataWithBytes:mil.data() length:mil.size()] writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+    NSString * link = [dir stringByAppendingPathComponent:@"weights.bin"];
+    [[NSFileManager defaultManager] removeItemAtPath:link error:nil];
+    [[NSFileManager defaultManager] linkItemAtPath:wpath toPath:link error:nil];
+    NSString * key = [NSString stringWithFormat:@"appllama-ffnc-%d-%d-%zx", il, rows, std::hash<std::string>{}(mil)];
+    id model = [(id<ALAneModel>) NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:key];
+    NSError * err = nil;
+    if (!model || ![a->client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"} qos:kQos error:&err] ||
+        ![a->client loadModel:model options:@{} qos:kQos error:&err]) {
+        fprintf(stderr, "appllama ANE: const program (layer %d, %d rows) failed: %s\n", il, rows, err ? err.description.UTF8String : "no model");
+        return nil;
+    }
+    NSDictionary * desc = [model modelAttributes][@"ANEFModelDescription"];
+    NSDictionary * proc = [desc[@"ANEFModelProcedures"] firstObject];
+    pr.model = model; pr.rows = rows; pr.symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
+    pr.in_idx = proc[@"ANEFModelInputSymbolIndexArray"]; pr.out_idx = proc[@"ANEFModelOutputSymbolIndexArray"];
+    return model;
+}
+
+static bool ready_const(ane_ffn * m) {
+    @autoreleasepool {
+        auto t0 = std::chrono::steady_clock::now();
+        // one row count only: 3 per layer (192 programs) ran out of Neural Engine resources ("no ANE resources");
+        // a batch of other rows runs on the GPU alone (ane_share_channels)
+        for (int rows : kBuckets) {
+            if (rows != kConstRows) { m->cmodels.push_back({}); m->requests.push_back({}); m->requests2.push_back({}); program d; m->progs.push_back(d); continue; }
+            std::vector<id> models, r0, r1;
+            for (size_t il = 0; il < m->layers.size(); il++) {
+                if (!m->layers[il].set) { models.push_back(nil); r0.push_back(nil); r1.push_back(nil); continue; }
+                program pr;
+                id model = build_const_program(m, (int) il, rows, pr);
+                if (!model) { m->ok = false; return false; }
+                models.push_back(model);
+                for (int slot = 0; slot < 2; slot++) {
+                    const surf & sx = slot ? m->x2 : m->x;
+                    const surf & sy = slot ? m->y2 : m->y;
+                    id req = [(id<ALAneRequest>) m->Request requestWithInputs:@[[(id<ALAneSurface>) m->SurfObj objectWithIOSurface:sx.s]] inputIndices:pr.in_idx
+                                outputs:@[[(id<ALAneSurface>) m->SurfObj objectWithIOSurface:sy.s]] outputIndices:pr.out_idx
+                                weightsBuffer:nil perfStats:nil procedureIndex:@0 sharedEvents:nil transactionHandle:nil];
+                    (slot ? r1 : r0).push_back(req);
+                }
+            }
+            m->cmodels.push_back(models); m->requests.push_back(r0); m->requests2.push_back(r1);
+            program dummy; dummy.rows = rows; m->progs.push_back(dummy);
+        }
+        size_t nprog = 0; for (const auto & b : m->cmodels) for (id x : b) nprog += x != nil;
+        fprintf(stderr, "appllama ANE: %zu const programs (%d rows) ready in %.1f s\n", nprog, kConstRows,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return m->ok;
+}
+
 bool ane_ffn_ready(const ane_ffn * a) {
     if (!a) return false;
     auto * m = const_cast<ane_ffn *>(a);
     if (!m->progs.empty()) return m->ok;
+    if (const_mode()) {
+        bool any = false;
+        for (const auto & l : m->layers) any |= l.set;
+        return any && ready_const(m);
+    }
     bool any = false;
     for (const auto & l : m->layers) any |= l.set;
     if (!any) return false;
@@ -286,7 +424,7 @@ void ane_ffn_start(ane_ffn * a, int il, const float * x, int rows, int64_t x_row
     IOSurfaceUnlock(a->x.s, 0, nil);
     a->ms_in += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tin).count();
     a->pending_layer = il;
-    id model = a->progs[b].model; id req = a->requests[b][il]; id client = a->client;
+    id model = const_mode() ? a->cmodels[b][il] : a->progs[b].model; id req = a->requests[b][il]; id client = a->client;
     dispatch_async(a->queue, ^{
         auto t0 = std::chrono::steady_clock::now();
         NSError * err = nil;
@@ -399,7 +537,8 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
     id<MTLSharedEvent> es = a->ev_start[il], ed = a->ev_done[il];
     // APPLLAMA_ANE_SAMELAYER=N (timing diagnosis only, wrong output): every layer evaluates layer N's weights
     static const int same = getenv("APPLLAMA_ANE_SAMELAYER") ? atoi(getenv("APPLLAMA_ANE_SAMELAYER")) : -1;
-    id model = a->progs[bucket_of(rows)].model; id req = (slot ? a->requests2 : a->requests)[bucket_of(rows)][same >= 0 ? same : il]; id client = a->client;
+    const int bk = bucket_of(rows), lk = same >= 0 ? same : il;
+    id model = const_mode() ? a->cmodels[bk][lk] : a->progs[bk].model; id req = (slot ? a->requests2 : a->requests)[bk][lk]; id client = a->client;
     static const bool trace = getenv("APPLLAMA_ANE_TRACE") != nullptr;
     if (trace) fprintf(stderr, "ane start encode il=%d v=%llu rows=%d\n", il, (unsigned long long) v, rows);
     [es notifyListener:a->listener atValue:v block:^(id<MTLSharedEvent> e, uint64_t value) {
@@ -424,6 +563,8 @@ void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * enc_obj_holder, vo
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
     encode_conv(enc, a->p_out, slot ? a->yb2 : a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
 }
+
+int ane_ffn_const_rows(void) { return const_mode() ? kConstRows : 0; }
 
 bool ane_ffn_has_layer(const ane_ffn * a, int il) { return a && il < (int) a->layers.size() && a->layers[il].set; }
 

@@ -24,6 +24,7 @@ int ane_share_channels(int n_ff, int n_tokens) {
     static const double share = [] { const char * e = getenv("APPLLAMA_ANE"); return e ? atof(e) : 0.0; }();
     static const int min_rows = [] { const char * e = getenv("APPLLAMA_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
     if (share <= 0.0 || n_tokens < min_rows || n_tokens > 1024) return 0;
+    if (ane_ffn_const_rows() > 0 && n_tokens != ane_ffn_const_rows()) return 0;
     const double f = share >= 1.0 ? 1.0 / 3.0 : share;     // APPLLAMA_ANE=1 means the default third
     int c = (int) (n_ff * f) / 256 * 256;
     return c >= 256 && c < n_ff ? c : 0;

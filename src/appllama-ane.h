@@ -18,6 +18,8 @@ void      ane_ffn_free(ane_ffn * a);
 // int8 rows of the slice of one layer, from F32 rows: gate/up [channels][n_embd], down [n_embd][channels].
 bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down);
 bool ane_ffn_ready(const ane_ffn * a);
+// const mode: the one row count its programs take (0: weights as inputs, any bucket)
+int ane_ffn_const_rows(void);
 bool ane_ffn_has_layer(const ane_ffn * a, int il);
 
 // Starts the layer's slice on x (F32 [rows][n_embd]); join waits for it and writes F32 [rows][n_embd].
