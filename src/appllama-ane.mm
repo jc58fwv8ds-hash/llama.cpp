@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <set>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -41,7 +42,9 @@ namespace appllama {
 
 static const unsigned kQos = 25;
 static const int kBuckets[] = { 256, 512, 1024 };
-static const int kConstRows = 1024;   // const mode: the one row count programs are built for
+// const mode: the one row count programs are built for - a batch, or half of one when its halves interleave
+static int const_rows_now() { static const int v = getenv("APPLLAMA_HALVES") && atoi(getenv("APPLLAMA_HALVES")) ? 512 : 1024; return v; }
+#define kConstRows (const_rows_now())
 
 struct surf {
     IOSurfaceRef s = nullptr;
@@ -130,6 +133,7 @@ struct ane_ffn {
     std::vector<std::vector<id>> cmodels;    // const mode: [bucket][layer] programs with the layer's weights inside
     struct cw { uint64_t g, sg, u, su, d, sd; };
     std::vector<cw> cofs;                    // const mode: blob offsets per layer
+    std::vector<std::string> cache_dirs;     // const mode: this run's weight directories (others are removed)
     dispatch_queue_t queue = nullptr;
     dispatch_semaphore_t done = nullptr;
     std::atomic<bool> ok{true};
@@ -222,7 +226,15 @@ ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer) {
         a->y = make_surf(1024, n_embd, false);
         a->x2 = make_surf(1024, n_embd, false);
         a->y2 = make_surf(1024, n_embd, false);
-        a->queue = dispatch_queue_create("appllama.ane", DISPATCH_QUEUE_SERIAL);
+        // the queue that starts each Neural Engine evaluation: an unspecified QoS can land on an efficiency core and
+        // delay every start (APPLLAMA_ANE_QOS: 0 default, 1 user-initiated, 2 user-interactive)
+        {
+            const int q = getenv("APPLLAMA_ANE_QOS") ? atoi(getenv("APPLLAMA_ANE_QOS")) : 2;
+            dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
+            if (q == 1) attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+            if (q == 2) attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+            a->queue = dispatch_queue_create("appllama.ane", attr);
+        }
         a->done = dispatch_semaphore_create(0);
         return a;
     }
@@ -262,10 +274,22 @@ bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up
         quant_rows(gate, C, H, H, q, sc); o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1);
         quant_rows(up,   C, H, H, q, sc); o.u = b.add(q.data(), q.size(), 4); o.su = b.add(sc.data(), sc.size()*2, 1);
         quant_rows(down, H, C, C, q, sc); o.d = b.add(q.data(), q.size(), 4); o.sd = b.add(sc.data(), sc.size()*2, 1);
-        NSString * dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"appllama-anec-%d-%d-%d-%d", getpid(), H, C, il]];
+        // one directory per weight content, kept and reused across runs (a run writes ~5.5 GB of these at share 0.33:
+        // per-process temporary directories filled the disk); entries of other contents are removed once all are ready
+        uint64_t hsh = 1469598103934665603ull ^ b.f.size();
+        {
+            const uint64_t * w64 = (const uint64_t *) b.f.data();
+            for (size_t i = 0; i < b.f.size() / 8; i++) { hsh ^= w64[i]; hsh *= 0x100000001b3ull; hsh ^= hsh >> 29; }
+        }
+        NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/appllama/ane"];
+        NSString * dir = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"%d-%d-%016llx", H, C, (unsigned long long) hsh]];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString * path = [dir stringByAppendingPathComponent:@"weights.bin"];
-        [[NSData dataWithBytesNoCopy:b.f.data() length:b.f.size() freeWhenDone:NO] writeToFile:path atomically:NO];
+        NSDictionary * at = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        if (!at || [at fileSize] != b.f.size()) {
+            [[NSData dataWithBytesNoCopy:b.f.data() length:b.f.size() freeWhenDone:NO] writeToFile:path atomically:YES];
+        }
+        a->cache_dirs.push_back(dir.lastPathComponent.UTF8String);
         w.blob = path.UTF8String;
         if ((int) a->cofs.size() < (int) a->layers.size()) a->cofs.resize(a->layers.size());
         a->cofs[il] = o;
@@ -352,6 +376,13 @@ static bool ready_const(ane_ffn * m) {
             }
             m->cmodels.push_back(models); m->requests.push_back(r0); m->requests2.push_back(r1);
             program dummy; dummy.rows = rows; m->progs.push_back(dummy);
+        }
+        {
+            NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/appllama/ane"];
+            std::set<std::string> keep(m->cache_dirs.begin(), m->cache_dirs.end());
+            for (NSString * e in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil]) {
+                if (!keep.count(e.UTF8String)) [[NSFileManager defaultManager] removeItemAtPath:[root stringByAppendingPathComponent:e] error:nil];
+            }
         }
         size_t nprog = 0; for (const auto & b : m->cmodels) for (id x : b) nprog += x != nil;
         fprintf(stderr, "appllama ANE: %zu const programs (%d rows) ready in %.1f s\n", nprog, kConstRows,

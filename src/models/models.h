@@ -2704,6 +2704,15 @@ struct llama_model_qwen35 : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
+
+        // appllama halves (APPLLAMA_HALVES): the batch's two halves go through the layers interleaved, so the Neural
+        // Engine's FFN slice of one half overlaps the GPU's work on the other
+        struct appl_ffn_pend { ggml_tensor * out = nullptr, * dg = nullptr, * started = nullptr; void * ud = nullptr; int64_t rows = 0; };
+        struct appl_gdn_carry { ggml_tensor * conv_tail = nullptr, * state = nullptr; };
+        appl_ffn_pend appl_ffn_begin(ggml_tensor * cur, int il, int slot);
+        ggml_tensor * appl_ffn_end(const appl_ffn_pend & p);
+        ggml_tensor * appl_gdn_half(llm_graph_input_rs * inp, ggml_tensor * cur, int il, int half, appl_gdn_carry & carry);
+        bool appl_halves_ok(int64_t n_tokens) const;
     };
 
     struct graph_mtp : public llm_graph_context {
