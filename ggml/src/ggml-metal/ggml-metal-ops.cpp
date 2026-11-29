@@ -1,4 +1,7 @@
 #include <string>
+#include <unordered_map>
+#include <mutex>
+#include <algorithm>
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -2807,6 +2810,64 @@ static bool appl_i8_applies(const ggml_tensor * op) {
         a->nb[0] == ggml_type_size(a->type) && b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0;  // rows may be strided (a K-slice view)
 }
 
+// appllama: int8 weight cache shared across the products of a graph (see ggml_metal_op_appl_i8_plan)
+struct appl_i8_slot { size_t offs; bool quant; };
+static std::mutex g_appl_i8_mu;
+static std::unordered_map<const ggml_tensor *, appl_i8_slot> g_appl_i8_plan;
+
+static size_t appl_i8_cache_bytes() {
+    static const size_t v = [] { const char * e = getenv("APPLLAMA_I8_CACHE_MB"); return (size_t) (e ? atoi(e) : 768) << 20; }();
+    return v;
+}
+
+void ggml_metal_op_appl_i8_plan(ggml_metal_device_t dev, const ggml_cgraph * gf) {
+    std::lock_guard<std::mutex> lock(g_appl_i8_mu);
+    g_appl_i8_plan.clear();
+    const size_t R = appl_i8_cache_bytes();
+    if (R == 0 || !appl_i8_direct() || !ggml_metal_device_appl_ring(dev, R).metal) return;
+    struct entry { std::string key; size_t offs, size; };
+    std::vector<entry> live;           // in allocation order
+    size_t head = 0;
+    auto key_of = [](const ggml_tensor * a) {
+        char key[160];
+        snprintf(key, sizeof(key), "%p/%lld/%lld/%zu", a->data, (long long) a->ne[0], (long long) a->ne[1], a->nb[1]);
+        return std::string(key);
+    };
+    // only weights the graph uses more than once go to the cache (the two halves of a batch); the others keep their
+    // node's own scratch, with no extra barrier
+    std::unordered_map<std::string, int> uses;
+    for (int i = 0; i < gf->n_nodes; i++) {
+        const ggml_tensor * op = gf->nodes[i];
+        if (op->op == GGML_OP_MUL_MAT && appl_i8_applies(op)) uses[key_of(op->src[0])]++;
+    }
+    for (int i = 0; i < gf->n_nodes; i++) {
+        const ggml_tensor * op = gf->nodes[i];
+        if (op->op != GGML_OP_MUL_MAT || !appl_i8_applies(op)) continue;
+        const ggml_tensor * a = op->src[0];
+        const std::string key = key_of(a);
+        if (uses[key] < 2) continue;
+        const int64_t K = a->ne[0], M = a->ne[1];
+        const size_t need = GGML_PAD((size_t) (M*K), 256) + GGML_PAD((size_t) M*appl_i8_nseg(K)*sizeof(float), 256);
+        if (need > R) continue;
+        auto hit = std::find_if(live.begin(), live.end(), [&](const entry & e) { return e.key == key; });
+        if (hit != live.end()) { g_appl_i8_plan[op] = { hit->offs, false }; continue; }
+        if (head + need > R) head = 0;
+        live.erase(std::remove_if(live.begin(), live.end(), [&](const entry & e) {
+            return e.offs < head + need && head < e.offs + e.size; }), live.end());
+        live.push_back({ key, head, need });
+        g_appl_i8_plan[op] = { head, true };
+        head += need;
+    }
+}
+
+static bool appl_i8_slot_of(const ggml_tensor * op, appl_i8_slot & s) {
+    std::lock_guard<std::mutex> lock(g_appl_i8_mu);
+    auto it = g_appl_i8_plan.find(op);
+    if (it == g_appl_i8_plan.end()) return false;
+    s = it->second;
+    return true;
+}
+
 static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor);
 static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing);
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
@@ -3120,6 +3181,16 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         char name[128];
         if (appl_i8_direct()) {
             ggml_metal_buffer_id bid_wq = bid_bq; bid_wq.offs += GGML_PAD(Npad*K, 16);
+            appl_i8_slot slot;
+            bool quant_w = true;
+            if (appl_i8_slot_of(op, slot)) {
+                // the weight's int8 copy and scales live in the shared cache: converted here, or by an earlier node
+                ggml_metal_buffer_id ring = ggml_metal_device_appl_ring(ctx->dev, appl_i8_cache_bytes());
+                bid_wq = ring; bid_wq.offs = slot.offs;
+                bid_sw = ring; bid_sw.offs = slot.offs + GGML_PAD((size_t) (M*K), 256);
+                quant_w = slot.quant;
+                ggml_metal_encoder_memory_barrier(enc);   // ggml's concurrency tracking does not see the cache
+            }
             snprintf(name, sizeof(name), "kernel_appl_quant_w_%s", ggml_type_name(op->src[0]->type));
             auto p_qw = ggml_metal_library_get_pipeline(lib, name);
             if (!p_qw.pipeline) p_qw = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -3135,6 +3206,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             auto p_mm = ggml_metal_library_get_pipeline(lib, mname);
             if (!p_mm.pipeline) p_mm = ggml_metal_library_compile_pipeline(lib, mname, mname, nullptr);
             // the weight as int8, one scale per row and segment
+            if (quant_w) {
             ggml_metal_encoder_set_pipeline(enc, p_qw);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
@@ -3143,6 +3215,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 4);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float) + 16, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, M, nseg, 1, 256, 1, 1);
+            }
             // the activations as int8
             ggml_metal_encoder_set_pipeline(enc, p_qa);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

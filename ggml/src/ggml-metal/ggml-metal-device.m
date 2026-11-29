@@ -1464,6 +1464,19 @@ struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t 
     return res;
 }
 
+struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev, size_t size) {
+    static id<MTLBuffer> ring = nil;
+    static size_t ring_size = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ring = [dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        ring_size = ring ? size : 0;
+        if (getenv("APPLLAMA_REPACK_DEBUG")) GGML_LOG_INFO("appllama i8 cache: %.0f MiB\n", size/1048576.0);
+    });
+    struct ggml_metal_buffer_id res = { ring_size >= size ? (void *) ring : nil, 0 };
+    return res;
+}
+
 void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
     return dev->mtl_device;
 }

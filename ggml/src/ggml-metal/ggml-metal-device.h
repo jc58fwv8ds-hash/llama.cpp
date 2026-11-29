@@ -329,6 +329,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
 void ggml_metal_device_free(ggml_metal_device_t dev);
 
 
+// appllama (M5): a persistent private buffer of `size` bytes (made once) for the int8 weight cache of prompt reading
+struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev, size_t size);
+
 // appllama (M5): the decode copy of a weight, repacked in 32-row tiles of word-interleaved blocks (kernel_appl_repack32),
 // made once per weight on first use (synchronously) and kept for the life of the device. metal == nil if it cannot be.
 struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t dev, struct ggml_metal_buffer_id src,
