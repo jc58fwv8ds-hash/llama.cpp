@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 #include <dlfcn.h>
 
 #include <chrono>
@@ -35,6 +36,8 @@
 @end
 
 namespace appllama {
+#define GGML_UNUSED_APPL(x) (void)(x)
+#define GGML_ASSERT_APPL(x) do { if (!(x)) { fprintf(stderr, "appllama ANE: %s failed\n", #x); abort(); } } while (0)
 
 static const unsigned kQos = 25;
 static const int kBuckets[] = { 256, 512, 1024 };
@@ -92,6 +95,17 @@ struct ane_ffn {
     int pending_layer = -1;
     int64_t evals = 0, failures = 0; double ms = 0;
     double ms_in = 0, ms_wait = 0, ms_out = 0;
+
+    // GPU-driven path (ane_ffn_metal_*): the x / y surfaces seen as Metal buffers (no copy), the conversions as GPU
+    // kernels, and per layer a start event the GPU signals once x is written (a listener then runs the Neural Engine)
+    // and a done event the GPU waits on before it reads y
+    id<MTLDevice> dev = nil;
+    id<MTLBuffer> xb = nil, yb = nil;
+    id<MTLComputePipelineState> p_in = nil, p_out = nil;
+    std::vector<id<MTLSharedEvent>> ev_start, ev_done;
+    std::vector<uint64_t> n_start, n_join;
+    MTLSharedEventListener * listener = nil;
+    bool metal = false;
 };
 
 static bool build_program(ane_ffn * a, program & pr, int rows) {
@@ -301,6 +315,95 @@ bool ane_ffn_join(ane_ffn * a, int il, float * y, int rows, int64_t y_row_stride
                             (long long) self->evals, self->ms, self->ms_in, self->ms_wait, self->ms_out); });
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- GPU-driven
+
+static NSString * const kConvSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct cv { uint cols4; uint rows; uint src_stride; uint dst_stride; };\n"
+    "kernel void f32_to_f16(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant cv & p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "  if (g.x >= p.cols4 || g.y >= p.rows) return;\n"
+    "  ((device half4 *)(d + g.y*p.dst_stride))[g.x] = half4(((device const float4 *)(s + g.y*p.src_stride))[g.x]); }\n"
+    "kernel void f16_to_f32(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant cv & p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "  if (g.x >= p.cols4 || g.y >= p.rows) return;\n"
+    "  ((device float4 *)(d + g.y*p.dst_stride))[g.x] = float4(((device const half4 *)(s + g.y*p.src_stride))[g.x]); }\n";
+
+// The Metal objects are made on the first encode, from the encoder's own device: events and buffers of another
+// MTLDevice object are not those ggml's command buffers signal and wait on.
+static bool metal_objects(ane_ffn * a, id<MTLDevice> dev) {
+    if (a->dev) return a->dev == dev;
+    @autoreleasepool {
+        a->dev = dev;
+        a->xb = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(a->x.s) length:IOSurfaceGetAllocSize(a->x.s)
+                                      options:MTLResourceStorageModeShared deallocator:nil];
+        a->yb = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(a->y.s) length:IOSurfaceGetAllocSize(a->y.s)
+                                      options:MTLResourceStorageModeShared deallocator:nil];
+        NSError * err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kConvSrc options:nil error:&err];
+        if (!a->xb || !a->yb || !lib) { fprintf(stderr, "appllama ANE: GPU path unavailable (%s)\n", err ? err.description.UTF8String : "buffers"); a->ok = false; return false; }
+        a->p_in  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"f32_to_f16"] error:&err];
+        a->p_out = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"f16_to_f32"] error:&err];
+        const size_t n = a->layers.size();
+        for (size_t i = 0; i < n; i++) { a->ev_start.push_back([dev newSharedEvent]); a->ev_done.push_back([dev newSharedEvent]); }
+        a->n_start.assign(n, 0); a->n_join.assign(n, 0);
+        a->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:a->queue];
+    }
+    return a->p_in && a->p_out;
+}
+
+bool ane_ffn_metal_init(ane_ffn * a) {
+    if (!a) return false;
+    if (getenv("APPLLAMA_ANE_GPU") && atoi(getenv("APPLLAMA_ANE_GPU")) == 0) return false;
+    a->metal = true;
+    fprintf(stderr, "appllama ANE: GPU-driven start/join (shared events, no CPU sync)\n");
+    return true;
+}
+
+bool ane_ffn_metal_ready(const ane_ffn * a) { return a && a->metal && a->ok; }
+
+static void encode_conv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, id<MTLBuffer> s, size_t so,
+                        id<MTLBuffer> d, size_t dofs, uint32_t cols, uint32_t rows, uint32_t ss, uint32_t ds) {
+    struct { uint32_t cols4, rows, src_stride, dst_stride; } prm = { cols / 4, rows, ss, ds };
+    [enc setComputePipelineState:p];
+    [enc setBuffer:s offset:so atIndex:0];
+    [enc setBuffer:d offset:dofs atIndex:1];
+    [enc setBytes:&prm length:sizeof(prm) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(cols / 4, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+}
+
+void ane_ffn_metal_start(ane_ffn * a, int il, void * enc_obj_holder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
+                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
+    const int b = bucket_of(rows);
+    GGML_UNUSED_APPL(b);
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
+    GGML_ASSERT_APPL(metal_objects(a, enc.device));
+    encode_conv(enc, a->p_in, (__bridge id<MTLBuffer>) src_buf, src_offs, a->xb, 0, a->n_embd, rows, (uint32_t) src_row_bytes, a->x.stride);
+    const uint64_t v = ++a->n_start[il];
+    id<MTLSharedEvent> es = a->ev_start[il], ed = a->ev_done[il];
+    id model = a->progs[bucket_of(rows)].model; id req = a->requests[bucket_of(rows)][il]; id client = a->client;
+    static const bool trace = getenv("APPLLAMA_ANE_TRACE") != nullptr;
+    if (trace) fprintf(stderr, "ane start encode il=%d v=%llu rows=%d\n", il, (unsigned long long) v, rows);
+    [es notifyListener:a->listener atValue:v block:^(id<MTLSharedEvent> e, uint64_t value) {
+        (void) e; (void) value;
+        if (trace) fprintf(stderr, "ane listener il=%d v=%llu\n", il, (unsigned long long) v);
+        auto t0 = std::chrono::steady_clock::now();
+        NSError * err = nil;
+        const BOOL ok = [client evaluateWithModel:model options:@{} request:req qos:kQos error:&err];
+        a->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        a->evals++;
+        if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "appllama ANE: evaluate failed: %s\n", err.description.UTF8String); }
+        ed.signaledValue = v;   // also on failure, so the GPU does not wait forever (the run aborts on a->ok)
+    }];
+    event(enc_obj_holder, (__bridge void *) es, v, false);
+}
+
+void ane_ffn_metal_join(ane_ffn * a, int il, void * enc_obj_holder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
+                        void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
+    const uint64_t v = ++a->n_join[il];
+    if (getenv("APPLLAMA_ANE_TRACE")) fprintf(stderr, "ane join encode il=%d v=%llu\n", il, (unsigned long long) v);
+    event(enc_obj_holder, (__bridge void *) a->ev_done[il], v, true);
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
+    encode_conv(enc, a->p_out, a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
 }
 
 bool ane_ffn_has_layer(const ane_ffn * a, int il) { return a && il < (int) a->layers.size() && a->layers[il].set; }

@@ -56,6 +56,17 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
+// appllama: a hook that encodes GGML_OP_CUSTOM nodes on the GPU (the Neural Engine slice's start and join). With
+// encoder == NULL it answers whether it takes the node; otherwise it encodes it. id<MTLBuffer> handles and offsets of
+// the node's first source and of the node itself are passed as void pointers.
+struct ggml_metal_encoder;
+typedef bool (*ggml_metal_appl_custom_hook_t)(const struct ggml_tensor * node, struct ggml_metal_encoder * encoder,
+        void * src_buf, size_t src_offs, void * dst_buf, size_t dst_offs);
+GGML_BACKEND_API void ggml_metal_appl_set_custom_hook(ggml_metal_appl_custom_hook_t hook);
+// within a hook: the raw id<MTLComputeCommandEncoder>, and an event signal / wait between two compute encoders
+GGML_BACKEND_API void * ggml_metal_appl_encoder_obj(struct ggml_metal_encoder * encoder);
+GGML_BACKEND_API void   ggml_metal_appl_encoder_event(struct ggml_metal_encoder * encoder, void * shared_event, uint64_t value, bool wait);
+
 #ifdef __cplusplus
 }
 #endif

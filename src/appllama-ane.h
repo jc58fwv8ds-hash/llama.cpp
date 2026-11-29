@@ -24,6 +24,15 @@ bool ane_ffn_has_layer(const ane_ffn * a, int il);
 void ane_ffn_start(ane_ffn * a, int il, const float * x, int rows, int64_t x_row_stride);
 bool ane_ffn_join(ane_ffn * a, int il, float * y, int rows, int64_t y_row_stride);
 
+// GPU-driven start / join (shared events): encoded into ggml-metal's compute stream by its custom-op hook, with no CPU
+// sync in the graph. `event` / `obj` are ggml_metal_appl_encoder_event / ggml_metal_appl_encoder_obj.
+bool ane_ffn_metal_init(ane_ffn * a);
+bool ane_ffn_metal_ready(const ane_ffn * a);
+void ane_ffn_metal_start(ane_ffn * a, int il, void * encoder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
+                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *));
+void ane_ffn_metal_join(ane_ffn * a, int il, void * encoder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
+                        void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *));
+
 // diagnostics: evaluations, their total milliseconds, and failures
 void ane_ffn_stats(const ane_ffn * a, int64_t * evals, double * ms, int64_t * failures);
 

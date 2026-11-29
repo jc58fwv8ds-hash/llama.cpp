@@ -831,12 +831,31 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    id<MTLCommandBuffer> cmd_buf;   // appllama: to put an event between two compute encoders
+    bool concurrent;
 };
+
+static ggml_metal_appl_custom_hook_t g_appl_hook = NULL;
+void ggml_metal_appl_set_custom_hook(ggml_metal_appl_custom_hook_t hook) { g_appl_hook = hook; }
+ggml_metal_appl_custom_hook_t ggml_metal_appl_get_custom_hook(void) { return g_appl_hook; }
+void * ggml_metal_appl_encoder_obj(struct ggml_metal_encoder * encoder) { return (__bridge void *) encoder->obj; }
+void ggml_metal_appl_encoder_event(struct ggml_metal_encoder * encoder, void * shared_event, uint64_t value, bool wait) {
+    [encoder->obj endEncoding];
+    [encoder->obj release];   // retained by ggml_metal_encoder_init (manual reference counting here)
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) shared_event;
+    if (wait) [encoder->cmd_buf encodeWaitForEvent:ev value:value];
+    else      [encoder->cmd_buf encodeSignalEvent:ev value:value];
+    encoder->obj = encoder->concurrent ? [encoder->cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent]
+                                       : [encoder->cmd_buf computeCommandEncoder];
+    [encoder->obj retain];
+}
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    res->cmd_buf = cmd_buf;
+    res->concurrent = concurrent;
 
     if (concurrent) {
         res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
@@ -1587,6 +1606,9 @@ static bool ggml_metal_supports_mul_mat_op(
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_CUSTOM) {
+        return g_appl_hook && g_appl_hook(op, NULL, NULL, 0, NULL, 0);
+    }
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;

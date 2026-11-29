@@ -6,6 +6,9 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#ifdef APPLLAMA_ANE_METAL
+#include "ggml-metal.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +52,10 @@ struct model_ane { ane_ffn * a = nullptr; bool tried = false; std::vector<layer_
 static std::mutex g_mu;
 static std::map<const void *, model_ane> g_models;
 
+#ifdef APPLLAMA_ANE_METAL
+static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc, void * src_buf, size_t src_offs, void * dst_buf, size_t dst_offs);
+#endif
+
 ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int n_layer,
                         const std::vector<ffn_tensors> & layers) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -81,6 +88,9 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
         return nullptr;
     }
     fprintf(stderr, "appllama ANE: FFN channels %d..%d of %d on the Neural Engine, %d layers\n", g0, n_ff, n_ff, n_layer);
+#ifdef APPLLAMA_ANE_METAL
+    if (ane_ffn_metal_init(a)) ggml_metal_appl_set_custom_hook(metal_hook);
+#endif
     m.a = a;
     m.uds.resize(n_layer);
     for (int il = 0; il < n_layer; il++) m.uds[il] = { a, il };
@@ -113,6 +123,31 @@ static void join_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
         GGML_ABORT("appllama ANE slice failed");
     }
 }
+
+#ifdef APPLLAMA_ANE_METAL
+// the layout ggml_custom_4d keeps in op_params (ggml-impl.h, struct ggml_custom_op_params)
+struct custom_params { ggml_custom_op_t fun; int n_tasks; void * userdata; };
+
+static void ev_tramp(void * enc, void * ev, uint64_t v, bool wait) { ggml_metal_appl_encoder_event((struct ggml_metal_encoder *) enc, ev, v, wait); }
+static void * obj_tramp(void * enc) { return ggml_metal_appl_encoder_obj((struct ggml_metal_encoder *) enc); }
+
+static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc, void * src_buf, size_t src_offs, void * dst_buf, size_t dst_offs) {
+    if (node->op != GGML_OP_CUSTOM) return false;
+    custom_params p;
+    memcpy(&p, node->op_params, sizeof(p));
+    if (p.fun != start_cb && p.fun != join_cb) return false;
+    auto * u = (layer_ud *) p.userdata;
+    if (!ane_ffn_metal_ready(u->a)) return false;
+    if (!enc) return true;
+    if (p.fun == start_cb) {
+        const ggml_tensor * x = node->src[0];
+        ane_ffn_metal_start(u->a, u->il, enc, src_buf, src_offs, (int) x->ne[1], (int64_t) x->nb[1], ev_tramp, obj_tramp);
+    } else {
+        ane_ffn_metal_join(u->a, u->il, enc, dst_buf, dst_offs, (int) node->ne[1], (int64_t) node->nb[1], ev_tramp, obj_tramp);
+    }
+    return true;
+}
+#endif
 
 ggml_tensor * ane_start(ggml_context * ctx, ggml_tensor * x, layer_ud * ud) {
     ggml_tensor * args[1] = { x };

@@ -285,6 +285,15 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     switch (node->op) {
+        case GGML_OP_CUSTOM:
+            {
+                // appllama: the Neural Engine slice's start / join, encoded by the hook (ggml_metal_appl_set_custom_hook)
+                ggml_metal_buffer_id bs = node->src[0] ? ggml_metal_get_buffer_id(node->src[0]) : ggml_metal_buffer_id{ nullptr, 0 };
+                ggml_metal_buffer_id bd = ggml_metal_get_buffer_id(node);
+                ggml_metal_encoder_memory_barrier(ctx->enc);
+                GGML_ASSERT(ggml_metal_appl_get_custom_hook()(node, (struct ggml_metal_encoder *) ctx->enc, bs.metal, bs.offs, bd.metal, bd.offs));
+                ggml_metal_encoder_memory_barrier(ctx->enc);
+            } break;
         case GGML_OP_CONCAT:
             {
                 n_fuse = ggml_metal_op_concat(ctx, idx);

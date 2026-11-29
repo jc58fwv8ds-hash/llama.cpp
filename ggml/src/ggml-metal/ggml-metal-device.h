@@ -6,6 +6,9 @@
 extern "C" {
 #endif
 
+#include "ggml-metal.h"
+ggml_metal_appl_custom_hook_t ggml_metal_appl_get_custom_hook(void);
+
 struct ggml_metal_buffer_id {
     void * metal; // id<MTLBuffer>
     size_t offs;
