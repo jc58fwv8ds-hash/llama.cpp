@@ -2873,9 +2873,10 @@ static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing
 // appllama T32: iq2_xxs weights rewritten in place into 32-row tiles (ggml_metal_kargs_appl_t32), read by
 // kernel_appl_t32mv (1..2 tokens), kernel_appl_t32mm (3..64) and kernel_appl_quant_w_iq2_xxs_t32 (prompts, int8 path).
 // Only weights in buffers Metal allocated (--no-mmap) are converted: a mapped model file is never written.
-// APPLLAMA_T32=1 on (needs APPLLAMA_MM_I8=1, the prompt path that reads it)
+// default on (APPLLAMA_T32=0 off); it needs APPLLAMA_MM_I8=1, the prompt path that reads it. Adopted 11/30 on the
+// accuracy criteria: top-1 agreement and KL against kld_base equal to the f32 path, PPL unchanged
 static bool appl_t32_enabled() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_T32"); return e && strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = getenv("APPLLAMA_T32"); return !e || strcmp(e, "0") != 0; }();
     return on && appl_i8_enabled() && appl_i8_direct();
 }
 
@@ -3052,7 +3053,10 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, nsg*32, 1, 1);
         return 1;
     }
-    // int8 matrix units for 3..32 tokens (activations int8 per token and 32 inputs); APPLLAMA_T32I8=1
+    // int8 matrix units for 3..32 tokens (activations int8 per token and 32 inputs); APPLLAMA_T32I8=1. EXPERIMENT, closed
+    // 11/30 (not to be on by default): forwards -4..5%, but top-1 agreement vs kld_base at 32 tokens 99.902% (half) ->
+    // 99.511% (all int8); ffn_down carries most of the mean KL (its input has outliers), the attention weights the
+    // largest single KL; with attention kept half, one of 9 requests flipped a token and fell into a repetition loop
     static const bool i8 = [] { const char * e = getenv("APPLLAMA_T32I8"); return e && strcmp(e, "0") != 0; }();
     // APPLLAMA_T32I8_SKIP: weight-name substrings kept on the half path (comma separated), e.g. "ffn_down"
     static const std::string skip = [] { const char * e = getenv("APPLLAMA_T32I8_SKIP"); return std::string(e ? e : ""); }();
