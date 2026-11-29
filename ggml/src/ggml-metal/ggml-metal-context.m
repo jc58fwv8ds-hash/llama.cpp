@@ -492,6 +492,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     ggml_metal_device_rsets_keep_alive(ctx->dev);
 
     // appllama: int8 weight cache plan (before any encoding thread starts)
+    ggml_metal_op_appl_t32_plan(ctx->dev, gf);   // before any node reads a weight
     ggml_metal_op_appl_i8_plan(ctx->dev, gf);
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them

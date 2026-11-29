@@ -1477,6 +1477,82 @@ struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev,
     return res;
 }
 
+static NSRecursiveLock * g_appl_t32_lock = nil;
+static NSMutableSet * g_appl_t32 = nil;
+static void appl_t32_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g_appl_t32_lock = [[NSRecursiveLock alloc] init]; g_appl_t32 = [[NSMutableSet alloc] init]; });
+}
+void ggml_metal_appl_t32_lock(void)   { appl_t32_init(); [g_appl_t32_lock lock]; }
+void ggml_metal_appl_t32_unlock(void) { [g_appl_t32_lock unlock]; }
+bool ggml_metal_appl_t32_is(const void * data) {
+    appl_t32_init();
+    [g_appl_t32_lock lock];
+    const bool r = [g_appl_t32 containsObject:[NSValue valueWithPointer:data]];
+    [g_appl_t32_lock unlock];
+    return r;
+}
+
+bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb) {
+    static id<MTLCommandQueue> queue = nil;   // its own queue, as ggml_metal_device_appl_repacked
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = [dev->mtl_device newCommandQueue]; });
+    appl_t32_init();
+    bool ok = false;
+    [g_appl_t32_lock lock];
+    if ([g_appl_t32 containsObject:[NSValue valueWithPointer:data]]) { [g_appl_t32_lock unlock]; return true; }
+    @autoreleasepool {
+        // all work committed so far (any context: they share the device queue) finishes before the bytes change
+        id<MTLCommandBuffer> drain = [dev->mtl_queue commandBuffer];
+        [drain commit];
+        [drain waitUntilCompleted];
+        const size_t bytes = (size_t) rows * nb * 66;
+        id<MTLBuffer> tmp = [dev->mtl_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, "kernel_appl_t32_pack_iq2_xxs");
+        if (!p.pipeline) p = ggml_metal_library_compile_pipeline(dev->library, "kernel_appl_t32_pack_iq2_xxs", "kernel_appl_t32_pack_iq2_xxs", nil);
+        if (tmp != nil && p.pipeline) {
+            int32_t a[2] = { (int32_t) rows, nb };
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p.pipeline->obj];
+            [enc setBytes:a length:sizeof(a) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>) bid.metal offset:bid.offs atIndex:1];
+            [enc setBuffer:tmp offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake((NSUInteger) (rows*nb), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb2 blitCommandEncoder];
+            [bl copyFromBuffer:tmp sourceOffset:0 toBuffer:(id<MTLBuffer>) bid.metal destinationOffset:bid.offs size:bytes];
+            [bl endEncoding];
+            [cb2 commit];
+            [cb2 waitUntilCompleted];
+            ok = cb.status == MTLCommandBufferStatusCompleted && cb2.status == MTLCommandBufferStatusCompleted;
+            if (ok) [g_appl_t32 addObject:[NSValue valueWithPointer:data]];
+        }
+        if (tmp != nil) [tmp release];
+    }
+    [g_appl_t32_lock unlock];
+    return ok;
+}
+
+// T32 bytes of a whole iq2_xxs tensor -> the original bytes [offset, offset + size)
+static void appl_t32_unpack_range(const uint8_t * t32, int64_t rows, int64_t nb, uint8_t * out, size_t offset, size_t size) {
+    const size_t rowb = (size_t) nb * 66;
+    for (size_t o = offset; o < offset + size; ) {
+        const int64_t r = (int64_t) (o / rowb);
+        const size_t  w = o % rowb;
+        const int64_t b = (int64_t) (w / 66);
+        const size_t  j = w % 66;
+        const uint8_t * tb = t32 + ((size_t) (r/32)*nb + b)*2112;
+        const int l = (int) (r % 32);
+        out[o - offset] = j < 2 ? tb[2048 + l*2 + j] : tb[((j - 2)/8)*256 + l*8 + (j - 2)%8];
+        o++;
+        GGML_UNUSED(rows);
+    }
+}
+
 void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
     return dev->mtl_device;
 }
@@ -2141,6 +2217,8 @@ struct ggml_metal_buffer {
     ggml_metal_device_t dev;
 };
 
+bool ggml_metal_buffer_appl_owned(ggml_metal_buffer_t buf) { return buf->owned; }
+
 static void ggml_metal_log_allocated_size(id<MTLDevice> device, size_t size_aligned) {
 #ifndef GGML_METAL_NDEBUG
 #if TARGET_OS_OSX || (TARGET_OS_IOS && __clang_major__ >= 15)
@@ -2452,6 +2530,13 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(tensor->data)) {
+        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "appllama T32: partial write of a converted weight");
+        appl_t32_init();
+        [g_appl_t32_lock lock];
+        [g_appl_t32 removeObject:[NSValue valueWithPointer:tensor->data]];
+        [g_appl_t32_lock unlock];
+    }
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
         return;
@@ -2507,7 +2592,29 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
     }
 }
 
+static void ggml_metal_buffer_get_tensor_raw(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+
 void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+        // appllama T32: a converted weight is read back in its original layout
+        ggml_metal_appl_t32_lock();
+        if (ggml_metal_appl_t32_is(tensor->data)) {
+            const size_t all = ggml_nbytes(tensor);
+            uint8_t * raw = (uint8_t *) malloc(all);
+            ggml_metal_buffer_get_tensor_raw(buf, tensor, raw, 0, all);
+            appl_t32_unpack_range(raw, tensor->ne[1], tensor->ne[0]/256, (uint8_t *) data, offset, size);
+            free(raw);
+            ggml_metal_appl_t32_unlock();
+            return;
+        }
+        ggml_metal_buffer_get_tensor_raw(buf, tensor, data, offset, size);
+        ggml_metal_appl_t32_unlock();
+        return;
+    }
+    ggml_metal_buffer_get_tensor_raw(buf, tensor, data, offset, size);
+}
+
+static void ggml_metal_buffer_get_tensor_raw(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
         memcpy(data, (const char *) tensor->data + offset, size);
         return;
@@ -2576,6 +2683,12 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (tensors[i]->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(tensors[i]->data)) {
+            for (size_t k = 0; k < n_tensors; k++) if (sizes[k]) ggml_metal_buffer_set_tensor(buf, tensors[k], data[k], offsets[k], sizes[k]);
+            return;
+        }
+    }
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
             if (sizes[i] == 0) {
@@ -2634,6 +2747,12 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
 
 void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_tensor * const * tensors, void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (tensors[i]->type == GGML_TYPE_IQ2_XXS) {   // appllama T32: one at a time, through the converting reader
+            for (size_t k = 0; k < n_tensors; k++) if (sizes[k]) ggml_metal_buffer_get_tensor(buf, tensors[k], data[k], offsets[k], sizes[k]);
+            return;
+        }
+    }
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
             if (sizes[i] == 0) {

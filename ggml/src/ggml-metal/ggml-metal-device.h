@@ -332,6 +332,14 @@ void ggml_metal_device_free(ggml_metal_device_t dev);
 // appllama (M5): a persistent private buffer of `size` bytes (made once) for the int8 weight cache of prompt reading
 struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev, size_t size);
 
+// appllama T32 (iq2_xxs rewritten in place into 32-row tiles, see ggml_metal_kargs_appl_t32): a registry of converted
+// weights by data pointer. The lock covers conversion and host reads, so a reader never sees half a conversion.
+void ggml_metal_appl_t32_lock(void);
+void ggml_metal_appl_t32_unlock(void);
+bool ggml_metal_appl_t32_is(const void * data);
+// converts rows x nb blocks at bid in place and registers data; false if it could not
+bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb);
+
 // appllama (M5): the decode copy of a weight, repacked in 32-row tiles of word-interleaved blocks (kernel_appl_repack32),
 // made once per weight on first use (synchronously) and kept for the life of the device. metal == nil if it cannot be.
 struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t dev, struct ggml_metal_buffer_id src,
@@ -368,6 +376,9 @@ struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_dev
 //
 
 typedef struct ggml_metal_buffer * ggml_metal_buffer_t;
+
+// appllama: the buffer was allocated by Metal (not mapped from a file), so its bytes may be rewritten
+bool ggml_metal_buffer_appl_owned(ggml_metal_buffer_t buf);
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared);
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);

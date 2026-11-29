@@ -2870,8 +2870,71 @@ static bool appl_i8_slot_of(const ggml_tensor * op, appl_i8_slot & s) {
 
 static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor);
 static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing);
+// appllama T32: iq2_xxs weights rewritten in place into 32-row tiles (ggml_metal_kargs_appl_t32), read by
+// kernel_appl_t32mv (1..2 tokens), kernel_appl_t32mm (3..64) and kernel_appl_quant_w_iq2_xxs_t32 (prompts, int8 path).
+// Only weights in buffers Metal allocated (--no-mmap) are converted: a mapped model file is never written.
+// APPLLAMA_T32=1 on (needs APPLLAMA_MM_I8=1, the prompt path that reads it)
+static bool appl_t32_enabled() {
+    static const bool on = [] { const char * e = getenv("APPLLAMA_T32"); return e && strcmp(e, "0") != 0; }();
+    return on && appl_i8_enabled() && appl_i8_direct();
+}
+
+static const ggml_tensor * appl_root(const ggml_tensor * t) {
+    while (t->view_src) t = t->view_src;
+    return t;
+}
+
+static bool appl_t32_eligible(const ggml_tensor * w) {
+    return w->type == GGML_TYPE_IQ2_XXS && w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        ggml_is_contiguous(w) && w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_metal_buffer_appl_owned((ggml_metal_buffer_t) w->buffer->context);
+}
+
+void ggml_metal_op_appl_t32_plan(ggml_metal_device_t dev, const ggml_cgraph * gf) {
+    if (!appl_t32_enabled()) return;
+    int n = 0; size_t bytes = 0; const auto t0 = ggml_time_us();
+    for (int i = 0; i < gf->n_nodes; i++) {
+        const ggml_tensor * op = gf->nodes[i];
+        if (op->op != GGML_OP_MUL_MAT) continue;
+        const ggml_tensor * w = appl_root(op->src[0]);
+        if (getenv("APPLLAMA_T32_DEBUG") && w->type == GGML_TYPE_IQ2_XXS) {
+            static int shown = 0;
+            if (shown++ < 3) fprintf(stderr, "appllama T32: %s ne %lld %lld contig %d buffer %p usage %d owned %d\n", w->name,
+                    (long long) w->ne[0], (long long) w->ne[1], ggml_is_contiguous(w), (void *) w->buffer,
+                    w->buffer ? (int) ggml_backend_buffer_get_usage(w->buffer) : -1,
+                    w->buffer ? (int) ggml_metal_buffer_appl_owned((ggml_metal_buffer_t) w->buffer->context) : -1);
+        }
+        if (!appl_t32_eligible(w) || ggml_metal_appl_t32_is(w->data)) continue;
+        if (!ggml_metal_device_appl_t32_convert(dev, ggml_metal_get_buffer_id(w), w->data, w->ne[1], (int32_t) (w->ne[0]/256))) {
+            GGML_LOG_WARN("appllama T32: %s not converted\n", w->name);
+        } else { n++; bytes += ggml_nbytes(w); }
+    }
+    if (n > 0) fprintf(stderr, "appllama T32: %d iq2_xxs weights (%.2f GiB) rewritten in place in %.0f ms\n", n, bytes/1073741824.0, (ggml_time_us() - t0)/1000.0);
+}
+
+static bool appl_t32_of(const ggml_tensor * op) {
+    if (!appl_t32_enabled()) return false;
+    const ggml_tensor * w = appl_root(op->src[0]);
+    return w->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(w->data);
+}
+
+// the view's geometry in the T32 layout: src0 buffer id at its first tile, and the arguments
+static ggml_metal_buffer_id appl_t32_args(const ggml_tensor * op, ggml_metal_kargs_appl_t32 & a) {
+    const ggml_tensor * v = op->src[0], * w = appl_root(v);
+    const size_t nb01 = w->nb[1];
+    const size_t off  = (size_t) ((const char *) v->data - (const char *) w->data);
+    const size_t row0 = off / nb01, boff = off % nb01;
+    GGML_ASSERT(v->nb[1] == nb01 && row0 % 32 == 0 && boff % 66 == 0 && v->ne[0] % 256 == 0 && "appllama T32: unsupported view");
+    a.K = (int32_t) v->ne[0]; a.M = (int32_t) v->ne[1]; a.N = (int32_t) op->src[1]->ne[1]; a.b0 = (int32_t) (boff/66);
+    a.tile_bytes = 32*nb01; a.nb11 = op->src[1]->nb[1]; a.nb1 = op->nb[1];
+    ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(w);
+    bid.offs += row0*nb01;   // = (row0/32) tiles
+    return bid;
+}
+
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
-    if (op->op == GGML_OP_MUL_MAT && (appl_mm16_applies(op, true) || (appl_rp_applies(op, true, true) && op->src[1]->ne[1] > 1)))
+    if (op->op == GGML_OP_MUL_MAT && (appl_mm16_applies(op, true) || (appl_rp_applies(op, true, true) && op->src[1]->ne[1] > 1) ||
+            (appl_t32_enabled() && op->src[0]->type == GGML_TYPE_IQ2_XXS && op->src[1]->ne[1] >= 3 && op->src[1]->ne[1] <= 64)))
         return GGML_PAD(64*op->src[0]->ne[0]*sizeof(uint16_t), 16);   // up to 64 tokens as half
     if (!appl_i8_applies(op)) return 0;
     const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
@@ -2968,6 +3031,54 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     return 1;
 }
 
+// appllama T32 products up to 64 tokens (the converted weight read in its tiles)
+static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    ggml_metal_kargs_appl_t32 a;
+    const ggml_metal_buffer_id bid_w = appl_t32_args(op, a);
+    const int N = a.N;
+    ggml_metal_encoder_t enc = ctx->enc;
+    char name[128];
+    if (N <= 2) {
+        static const int nsg = [] { const char * e = getenv("APPLLAMA_T32_MV_NSG"); return e ? atoi(e) : 4; }();
+        snprintf(name, sizeof(name), "kernel_appl_t32mv_iq2_xxs_%d_%d", nsg, N);
+        auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
+        if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, 256*8 + 128 + (size_t) (nsg - 1)*N*32*sizeof(float) + 16, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, nsg*32, 1, 1);
+        return 1;
+    }
+    const int NR = N <= 16 ? 1 : N <= 32 ? 2 : 4;
+    ggml_metal_kargs_mul_mm am = {};
+    am.ne00 = a.K; am.nb11 = op->src[1]->nb[1]; am.ne0 = a.M; am.ne1 = N;
+    auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
+    if (!pc.pipeline) pc = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act16", "kernel_appl_act16", nullptr);
+    snprintf(name, sizeof(name), "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
+    auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
+    bid_xh.offs += ggml_nbytes(op);     // [16*NR][K] half, from ggml_metal_op_mul_mat_extra_appl
+    ggml_metal_encoder_set_pipeline(enc, pc);
+    ggml_metal_encoder_set_bytes   (enc, &am, sizeof(am), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (a.K/4 + 255)/256, 16*NR, 1, 256, 1, 1);
+    ggml_metal_encoder_memory_barrier(enc);
+    const size_t smem = std::max((size_t) 4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) + 256*8 + 128;
+    ggml_metal_encoder_set_pipeline(enc, p);
+    ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, 4*32, 1, 1);
+    return 1;
+}
+
 // appllama: decode (1..16 tokens) reads a repacked copy of each weight (ggml_metal_device_appl_repacked): lane l of a
 // simdgroup takes row l of a 32-row tile, and every load instruction reads one cache line. APPLLAMA_REPACK = simdgroups
 // per tile (2, 4, 8), default 0 = off: Saluki forwards of 1/2/8/16 tokens took 94/147/150/161 ms with it against
@@ -3040,6 +3151,15 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
         return ggml_metal_op_fwht(ctx, idx);
+    }
+
+    if (appl_t32_of(op)) {
+        const ggml_tensor * b = op->src[1];
+        GGML_ASSERT(b->type == GGML_TYPE_F32 && b->ne[2] == 1 && b->ne[3] == 1 && b->nb[0] == sizeof(float) && ggml_is_contiguous(op));
+        if (b->ne[1] <= 64) {
+            return appl_t32(ctx, op);
+        }
+        GGML_ASSERT(appl_i8_applies(op) && "appllama T32: a converted weight needs the int8 prompt path");
     }
 
     const bool appl_small = appl_mv_ext() && appl_mv_ext_type(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32 &&
@@ -3205,7 +3325,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
                 quant_w = slot.quant;
                 ggml_metal_encoder_memory_barrier(enc);   // ggml's concurrency tracking does not see the cache
             }
-            snprintf(name, sizeof(name), "kernel_appl_quant_w_%s", ggml_type_name(op->src[0]->type));
+            const bool t32 = appl_t32_of(op);
+            if (t32) snprintf(name, sizeof(name), "kernel_appl_quant_w_iq2_xxs_t32");
+            else     snprintf(name, sizeof(name), "kernel_appl_quant_w_%s", ggml_type_name(op->src[0]->type));
             auto p_qw = ggml_metal_library_get_pipeline(lib, name);
             if (!p_qw.pipeline) p_qw = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
             auto p_qa = ggml_metal_library_get_pipeline(lib, "kernel_appl_quant_act");
@@ -3222,13 +3344,23 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             // the weight as int8, one scale per row and segment
             if (quant_w) {
             ggml_metal_encoder_set_pipeline(enc, p_qw);
+            if (t32) {
+                ggml_metal_kargs_appl_t32 a32;
+                const ggml_metal_buffer_id bid_w = appl_t32_args(op, a32);
+                ggml_metal_encoder_set_bytes   (enc, &a32, sizeof(a32), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
+            } else {
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            }
             ggml_metal_encoder_set_buffer  (enc, bid_wq, 2);
             ggml_metal_encoder_set_buffer  (enc, bid_sw, 3);
             ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 4);
+            if (t32) ggml_metal_encoder_dispatch_threadgroups(enc, (M + 31)/32, nseg, 1, 256, 1, 1);
+            else {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float) + 16, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, M, nseg, 1, 256, 1, 1);
+            }
             }
             // the activations as int8
             ggml_metal_encoder_set_pipeline(enc, p_qa);
