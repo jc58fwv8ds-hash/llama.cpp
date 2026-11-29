@@ -1564,7 +1564,7 @@ kernel void kernel_appl_act16(
 // appllama (M5) few-token product, v2: every simdgroup works alone on 32 weight rows (no threadgroup barrier). Per
 // 32-input step, lane l dequantizes row l's 32 weights into the simdgroup's stage (two alternating stages), and the
 // simdgroup runs a 16-token matmul2d on the matrix units with the tokens read straight from src1 (f32).
-template<int NSG, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+template<int NSG, int NR, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
 kernel void kernel_appl_sg16(
         constant ggml_metal_kargs_mul_mm & args,
         device const char  * srcA,
@@ -1574,7 +1574,7 @@ kernel void kernel_appl_sg16(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort lane  [[thread_index_in_simdgroup]]) {
-    constexpr int R = 16, C = 32, KS = 32, LD = APPL_SG16_LD;   // LD: stage row stride (halves), off the 64-byte bank period
+    constexpr int R = 16*NR, C = 32, KS = 32, LD = APPL_SG16_LD;   // R tokens (16 per NR)   // LD: stage row stride (halves), off the 64-byte bank period
     const int K = args.ne00, M = args.ne0, N = args.ne1;
     // NSG simdgroups share the 32 rows and split K; their sums meet in threadgroup memory at the end
     const int c0 = tgpig.x*C;
@@ -1607,7 +1607,7 @@ kernel void kernel_appl_sg16(
     }
 
     threadgroup float * red = (threadgroup float *) shmem;
-    constexpr int CAPN = 16;   // elements per lane of a 16x32 float destination
+    constexpr int CAPN = 16*NR;   // elements per lane of an R x 32 float destination
     if (NSG > 1) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgitg > 0) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) red[((sgitg - 1)*CAPN + e)*32 + lane] = acc[e];
@@ -1624,10 +1624,10 @@ kernel void kernel_appl_sg16(
     }
 }
 
-#define APPL_SG16_V(T, NSG, BLOCK, NL, DEQ) \
-template [[host_name("kernel_appl_sg16_" #T "_" #NSG)]] kernel void kernel_appl_sg16<NSG, BLOCK, NL, DEQ>( \
+#define APPL_SG16_V(T, NSG, NR, BLOCK, NL, DEQ) \
+template [[host_name("kernel_appl_sg16_" #T "_" #NSG "_r" #NR)]] kernel void kernel_appl_sg16<NSG, NR, BLOCK, NL, DEQ>( \
     constant ggml_metal_kargs_mul_mm &, device const char *, device const half *, device char *, threadgroup char *, uint3, ushort, ushort);
-#define APPL_SG16(T, BLOCK, NL, DEQ) APPL_SG16_V(T, 2, BLOCK, NL, DEQ) APPL_SG16_V(T, 4, BLOCK, NL, DEQ) APPL_SG16_V(T, 8, BLOCK, NL, DEQ)
+#define APPL_SG16(T, BLOCK, NL, DEQ) APPL_SG16_V(T, 4, 1, BLOCK, NL, DEQ) APPL_SG16_V(T, 4, 2, BLOCK, NL, DEQ) APPL_SG16_V(T, 4, 4, BLOCK, NL, DEQ)
 
 APPL_SG16(iq2_xxs, block_iq2_xxs, QK_NL, dequantize_iq2_xxs)
 APPL_SG16(iq2_xs,  block_iq2_xs,  QK_NL, dequantize_iq2_xs)
@@ -1726,7 +1726,7 @@ APPL_SG16T(2) APPL_SG16T(4) APPL_SG16T(8)
 // iq2_xxs, wide steps: a step covers KB inputs of the simdgroup's 32 rows; lane l decodes 32-input chunk l % (KB/32) of
 // rows l / (KB/32) + (32 / (KB/32)) i, so a load instruction reads KB/32 consecutive chunks of each of 32 / (KB/32) rows
 // (8 cache lines at KB = 128 instead of 32 at one chunk per lane); then KB/32 matmuls of K = 32 on the stage.
-template<int NSG, int KB>
+template<int NSG, int KB, int NR>
 kernel void kernel_appl_sg16w_iq2_xxs(
         constant ggml_metal_kargs_mul_mm & args,
         device const char  * srcA,
@@ -1736,7 +1736,7 @@ kernel void kernel_appl_sg16w_iq2_xxs(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort lane  [[thread_index_in_simdgroup]]) {
-    constexpr int R = 16, C = 32, KS = 32, CH = KB/32, RG = 32/CH;
+    constexpr int R = 16*NR, C = 32, KS = 32, CH = KB/32, RG = 32/CH;
     const int K = args.ne00, M = args.ne0, N = args.ne1;
     const int c0 = tgpig.x*C;
     threadgroup uint64_t * sgr = (threadgroup uint64_t *) shmem;
@@ -1787,7 +1787,7 @@ kernel void kernel_appl_sg16w_iq2_xxs(
     }
 
     threadgroup float * red = (threadgroup float *)(shmem + 256*8 + 128);
-    constexpr int CAPN = 16;
+    constexpr int CAPN = 16*NR;
     if (NSG > 1) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgitg > 0) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) red[((sgitg - 1)*CAPN + e)*32 + lane] = acc[e];
@@ -1803,9 +1803,9 @@ kernel void kernel_appl_sg16w_iq2_xxs(
         if (n < N && m < M) D[(size_t) n * M + m] = acc[e];
     }
 }
-#define APPL_SG16W(NSG, KB) template [[host_name("kernel_appl_sg16w_iq2_xxs_" #NSG "_" #KB)]] kernel void kernel_appl_sg16w_iq2_xxs<NSG, KB>( \
+#define APPL_SG16W(NSG, KB, NR) template [[host_name("kernel_appl_sg16w_iq2_xxs_" #NSG "_" #KB "_r" #NR)]] kernel void kernel_appl_sg16w_iq2_xxs<NSG, KB, NR>( \
     constant ggml_metal_kargs_mul_mm &, device const char *, device const half *, device char *, threadgroup char *, uint3, ushort, ushort);
-APPL_SG16W(2, 64) APPL_SG16W(4, 64) APPL_SG16W(8, 64)
+APPL_SG16W(4, 64, 1) APPL_SG16W(4, 64, 2) APPL_SG16W(4, 64, 4)
 
 
 

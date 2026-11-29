@@ -2872,7 +2872,7 @@ static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor);
 static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing);
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
     if (op->op == GGML_OP_MUL_MAT && (appl_mm16_applies(op, true) || (appl_rp_applies(op, true, true) && op->src[1]->ne[1] > 1)))
-        return GGML_PAD(16*op->src[0]->ne[0]*sizeof(uint16_t), 16);
+        return GGML_PAD(64*op->src[0]->ne[0]*sizeof(uint16_t), 16);   // up to 64 tokens as half
     if (!appl_i8_applies(op)) return 0;
     const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
     const int64_t Npad = (N + 127) / 128 * 128;
@@ -2911,8 +2911,8 @@ static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor) {
     static const int min_rows = [] { const char * e = getenv("APPLLAMA_MM16_MIN"); return e ? atoi(e) : 9; }();
     const ggml_tensor * a = op->src[0], * b = op->src[1];
     return has_tensor && appl_mm16_nsg() > 0 && (appl_mv_ext_type(a->type) || a->type == GGML_TYPE_Q8_0) &&
-        b->type == GGML_TYPE_F32 && b->ne[1] >= min_rows && b->ne[1] <= 16 && b->ne[2] == 1 && b->ne[3] == 1 &&
-        a->ne[2] == 1 && a->ne[3] == 1 && a->ne[0] % 32 == 0 && a->nb[0] == ggml_type_size(a->type) &&
+        b->type == GGML_TYPE_F32 && b->ne[1] >= min_rows && b->ne[1] <= 64 && b->ne[2] == 1 && b->ne[3] == 1 &&
+        a->ne[2] == 1 && a->ne[3] == 1 && a->ne[0] % 64 == 0 && a->nb[0] == ggml_type_size(a->type) &&
         b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0 && ggml_is_contiguous(op);
 }
 
@@ -2926,10 +2926,14 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     char name[128];
     // iq2_xxs: 64-input steps, lanes reading 2 consecutive chunks of 16 rows (16 tokens: 552 -> 451 us); APPLLAMA_MM16_WIDE=0 off
     static const bool wide = [] { const char * e = getenv("APPLLAMA_MM16_WIDE"); return !e || strcmp(e, "0") != 0; }();
-    if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_%d_64", nsg);
-    else if (tab) snprintf(name, sizeof(name), "kernel_appl_sg16t_iq2_xxs_%d", nsg);
-    else     snprintf(name, sizeof(name), "kernel_appl_sg16_%s_%d", ggml_type_name(op->src[0]->type), nsg);
-    const size_t smem = std::max((size_t) nsg*32*64*sizeof(uint16_t), (size_t) nsg*16*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
+    // up to 64 tokens: NR blocks of 16 (17..64-token verification went to the 128-token prompt tiles: 498 ms at 17)
+    const int64_t N = op->src[1]->ne[1];
+    const int NR = N <= 16 ? 1 : N <= 32 ? 2 : 4;
+    if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_4_64_r%d", NR);
+    else             snprintf(name, sizeof(name), "kernel_appl_sg16_%s_4_r%d", ggml_type_name(op->src[0]->type), NR);
+    GGML_UNUSED(nsg);
+    const int nsg_k = 4;
+    const size_t smem = std::max((size_t) nsg_k*32*64*sizeof(uint16_t), (size_t) nsg_k*16*NR*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
@@ -2942,7 +2946,7 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
     ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
-    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne00/4 + 255)/256, 16, 1, 256, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne00/4 + 255)/256, 16*NR, 1, 256, 1, 1);
     ggml_metal_encoder_memory_barrier(enc);
     ggml_metal_encoder_set_pipeline(enc, p);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -2950,7 +2954,7 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-    ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[0]->ne[1] + 31)/32, 1, 1, nsg*32, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[0]->ne[1] + 31)/32, 1, 1, nsg_k*32, 1, 1);
     return 1;
 }
 
