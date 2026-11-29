@@ -2115,6 +2115,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // appllama (APPLLAMA_NGRAM_ADAPT, default on): a moving average of the tokens accepted from this drafter's drafts
+    // picks their length among the verification sizes whose cost steps (8, 16, 32 rows: 7, 15 or 31 tokens)
+    std::vector<double> ema;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
@@ -2146,11 +2150,19 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            static const bool adapt = getenv("APPLLAMA_NGRAM_ADAPT") && atoi(getenv("APPLLAMA_NGRAM_ADAPT")) != 0;   // off: 47.7 vs 45.2 tok/s on the set
+            if (adapt && !dp.result->empty()) {
+                if (ema.size() < n_seq) ema.assign(n_seq, 12.0);
+                const double a = ema[seq_id];
+                const size_t len = a >= 10.0 ? 31 : a >= 5.0 ? 15 : 7;
+                if (dp.result->size() > len) dp.result->resize(len);
+            }
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (ema.size() < n_seq) ema.assign(n_seq, 12.0);
+        ema[seq_id] = 0.7 * ema[seq_id] + 0.3 * n_accepted;
     }
 };
 

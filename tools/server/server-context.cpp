@@ -4987,7 +4987,14 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
+                    static const bool appl_t = getenv("APPLLAMA_SPEC_TIMING") != nullptr;
+                    static double appl_ms = 0; static int64_t appl_n = 0, appl_rows = 0;
+                    const int64_t t0 = ggml_time_us();
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    if (appl_t) {
+                        appl_ms += (ggml_time_us() - t0) / 1000.0; appl_n++; appl_rows += (int64_t) spec_i_batch.size();
+                        if (appl_n % 50 == 0) SRV_INF("appllama accept: %.2f ms a cycle (%.1f rows)\n", appl_ms / appl_n, (double) appl_rows / appl_n);
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
