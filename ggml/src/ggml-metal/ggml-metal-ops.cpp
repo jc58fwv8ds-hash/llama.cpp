@@ -2780,7 +2780,7 @@ static bool appl_i8_direct() {
 }
 
 static int appl_i8_nseg(int64_t K) {
-    static const int want = [] { const char * e = getenv("APPLLAMA_I8_SEG"); return e ? atoi(e) : 1; }();
+    static const int want = [] { const char * e = getenv("APPLLAMA_I8_SEG"); return e ? atoi(e) : 4; }();   // 4: PPL +2.4% -> +0.6% for -5% (11/29)
     int n = want > 0 ? want : 1;
     while (n > 1 && (K % (128*n) != 0)) n--;   // segments are whole K steps
     return n;
