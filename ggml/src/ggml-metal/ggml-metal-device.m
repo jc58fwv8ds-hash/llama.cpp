@@ -1396,6 +1396,55 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     free(dev);
 }
 
+struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t dev, struct ggml_metal_buffer_id src,
+        int64_t rows, int64_t row_bytes, int32_t block_bytes, int32_t nb) {
+    static NSLock * lock = nil;
+    static NSMutableDictionary * cache = nil;
+    static id<MTLCommandQueue> queue = nil;   // its own queue: the shared one holds ggml's enqueued, not yet committed buffers
+    static size_t total = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; cache = [[NSMutableDictionary alloc] init]; queue = [dev->mtl_device newCommandQueue]; });
+
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    NSValue * key = [NSValue valueWithPointer:(const char *) src.metal + src.offs];
+    [lock lock];
+    id<MTLBuffer> buf = cache[key];
+    if (buf == nil) {
+        @autoreleasepool {
+            const int32_t W = (block_bytes + 3) / 4;
+            const int64_t words = (rows + 31)/32 * (int64_t) nb * W * 32;
+            buf = [dev->mtl_device newBufferWithLength:(NSUInteger) (words*4) options:MTLResourceStorageModeShared];
+            struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, "kernel_appl_repack32");
+            if (!p.pipeline) p = ggml_metal_library_compile_pipeline(dev->library, "kernel_appl_repack32", "kernel_appl_repack32", nil);
+            if (buf != nil && p.pipeline) {
+                struct { int64_t rows; int64_t row_bytes; int32_t block_bytes; int32_t nb; int32_t W; int32_t pad; } a =
+                    { rows, row_bytes, block_bytes, nb, W, 0 };
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p.pipeline->obj];
+                [enc setBytes:&a length:sizeof(a) atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>) src.metal offset:src.offs atIndex:1];
+                [enc setBuffer:buf offset:0 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger) words, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                cache[key] = buf;
+                [buf release];
+                total += (size_t) words*4;
+                if (getenv("APPLLAMA_REPACK_DEBUG")) GGML_LOG_INFO("appllama repack: %lld rows -> %.1f MiB (total %.1f MiB)\n",
+                        (long long) rows, words*4/1048576.0, total/1048576.0);
+            } else {
+                if (buf != nil) [buf release];
+                buf = nil;
+            }
+        }
+    }
+    [lock unlock];
+    if (buf != nil) { res.metal = (void *) buf; res.offs = 0; }
+    return res;
+}
+
 void * ggml_metal_device_get_obj(ggml_metal_device_t dev) {
     return dev->mtl_device;
 }

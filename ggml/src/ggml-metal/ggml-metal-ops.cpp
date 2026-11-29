@@ -2792,8 +2792,10 @@ static bool appl_i8_applies(const ggml_tensor * op) {
 }
 
 static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor);
+static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing);
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
-    if (op->op == GGML_OP_MUL_MAT && appl_mm16_applies(op, true)) return GGML_PAD(16*op->src[0]->ne[0]*sizeof(uint16_t), 16);
+    if (op->op == GGML_OP_MUL_MAT && (appl_mm16_applies(op, true) || (appl_rp_applies(op, true, true) && op->src[1]->ne[1] > 1)))
+        return GGML_PAD(16*op->src[0]->ne[0]*sizeof(uint16_t), 16);
     if (!appl_i8_applies(op)) return 0;
     const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
     const int64_t Npad = (N + 127) / 128 * 128;
@@ -2874,6 +2876,68 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     return 1;
 }
 
+// appllama: decode (1..16 tokens) reads a repacked copy of each weight (ggml_metal_device_appl_repacked): lane l of a
+// simdgroup takes row l of a 32-row tile, and every load instruction reads one cache line. APPLLAMA_REPACK = simdgroups
+// per tile (2, 4, 8), default 0 = off: Saluki forwards of 1/2/8/16 tokens took 94/147/150/161 ms with it against
+// 80/111/140/185 without (2026-11-29), and the copy costs the model's size again.
+static int appl_rp_nsg() {
+    static const int n = [] { const char * e = getenv("APPLLAMA_REPACK"); return e ? atoi(e) : 0; }();
+    return n == 2 || n == 4 || n == 8 ? n : 0;
+}
+
+static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing = false) {
+    const ggml_tensor * a = op->src[0], * b = op->src[1];
+    if (appl_rp_nsg() == 0 || !(appl_mv_ext_type(a->type) || a->type == GGML_TYPE_Q8_0)) return false;
+    // when the scratch is sized the weight may not have its buffer yet: size for it anyway
+    if (!sizing && (!a->buffer || ggml_backend_buffer_get_usage(a->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) return false;
+    if (b->type != GGML_TYPE_F32 || b->ne[1] < 1 || b->ne[1] > 16 || b->ne[2] != 1 || b->ne[3] != 1) return false;
+    if (b->ne[1] > 1 && !has_tensor) return false;
+    return a->ne[2] == 1 && a->ne[3] == 1 && ggml_is_contiguous(a) && b->nb[0] == sizeof(float) &&
+        b->nb[1] % 16 == 0 && ggml_is_contiguous(op) && a->ne[0] % ggml_blck_size(a->type) == 0;
+}
+
+static int appl_rp(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    const int nsg = appl_rp_nsg();
+    const int64_t K = a->ne[0], M = a->ne[1], N = op->src[1]->ne[1];
+    ggml_metal_buffer_id rp = ggml_metal_device_appl_repacked(ctx->dev, ggml_metal_get_buffer_id(a), M, a->nb[1],
+            (int32_t) ggml_type_size(a->type), (int32_t) (K / ggml_blck_size(a->type)));
+    if (rp.metal == nullptr) return 0;
+
+    ggml_metal_kargs_mul_mm args = {};
+    args.ne00 = K; args.nb01 = a->nb[1]; args.nb11 = op->src[1]->nb[1]; args.ne0 = op->ne[0]; args.ne1 = op->ne[1];
+    char name[128];
+    snprintf(name, sizeof(name), "kernel_appl_rp%s_%s_%d", N == 1 ? "1" : "16", ggml_type_name(a->type), nsg);
+    auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_buffer_id bid_in = ggml_metal_get_buffer_id(op->src[1]);
+    size_t smem = (size_t) nsg*32*sizeof(float);
+    if (N > 1) {
+        ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
+        bid_xh.offs += ggml_nbytes(op);     // [16][K] half, from ggml_metal_op_mul_mat_extra_appl
+        auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
+        if (!pc.pipeline) pc = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act16", "kernel_appl_act16", nullptr);
+        ggml_metal_encoder_set_pipeline(enc, pc);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_in, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (K/4 + 255)/256, 16, 1, 256, 1, 1);
+        ggml_metal_encoder_memory_barrier(enc);
+        bid_in = bid_xh;
+        smem = std::max((size_t) nsg*2*32*32*sizeof(uint16_t), (size_t) nsg*16*32*sizeof(float));
+    }
+    ggml_metal_encoder_set_pipeline(enc, p);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, rp, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_in, 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (M + 31)/32, 1, 1, nsg*32, 1, 1);
+    return 1;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2889,6 +2953,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     const bool appl_small = appl_mv_ext() && appl_mv_ext_type(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32 &&
         op->src[1]->ne[1] == 2 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
         op->src[0]->ne[0] % 128 == 0;   // 2 tokens: the extended mat-vec kernel (measured 362 vs 455 us); 3+ lose
+    if (appl_rp_applies(op, props_dev->has_tensor)) {
+        const int r = appl_rp(ctx, op);
+        if (r > 0) return r;
+    }
     if (appl_mm16_applies(op, props_dev->has_tensor)) {
         return appl_mm16(ctx, op);
     }

@@ -30,11 +30,12 @@ static std::vector<float> run(ggml_backend_t be, ggml_type ta, int M, int N, int
     ggml_build_forward_expand(g, C);
     for (int r = 1; r < nrep; r++) ggml_build_forward_expand(g, ggml_mul_mat(ctx, A, B));
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);   // as a model's weights (the decode repack path)
     ggml_backend_tensor_set(A, qa.data(), 0, qa.size());
     ggml_backend_tensor_set(B, b.data(), 0, b.size()*sizeof(float));
     ggml_backend_graph_compute(be, g);
     if (getenv("PERF_ONLY") && strcmp(ggml_backend_name(be), "CPU") != 0) {
-        int reps = 30; auto t0 = ggml_time_us();
+        int reps = getenv("PERF_REPS") ? atoi(getenv("PERF_REPS")) : 30; auto t0 = ggml_time_us();
         for (int r = 0; r < reps; r++) ggml_backend_graph_compute(be, g);
         double us = (ggml_time_us() - t0) / (double) reps / 20.0;
         printf("%s M=%d N=%d K=%d: %.1f us  %.2f TFLOPS  %.0f GB/s weights\n", ggml_type_name(ta), M, N, K, us, 2.0*M*N*K/us/1e6, (double) ggml_row_size(ta, K)*M/us/1e3);

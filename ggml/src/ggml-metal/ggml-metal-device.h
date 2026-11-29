@@ -325,6 +325,12 @@ void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t 
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
 void ggml_metal_device_free(ggml_metal_device_t dev);
 
+
+// appllama (M5): the decode copy of a weight, repacked in 32-row tiles of word-interleaved blocks (kernel_appl_repack32),
+// made once per weight on first use (synchronously) and kept for the life of the device. metal == nil if it cannot be.
+struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t dev, struct ggml_metal_buffer_id src,
+        int64_t rows, int64_t row_bytes, int32_t block_bytes, int32_t nb);
+
 ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
 
 void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
