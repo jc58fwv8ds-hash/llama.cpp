@@ -4712,12 +4712,25 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        // appllama (APPLLAMA_SPEC_TIMING=1): target decode time vs the CPU gap since the previous decode ended
+        static const bool appl_t = getenv("APPLLAMA_SPEC_TIMING") != nullptr;
+        static int64_t appl_prev_end = 0, appl_n = 0; static double appl_dec = 0, appl_gap = 0;
+        const int64_t appl_t0 = ggml_time_us();
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (appl_t && batch.view.size() <= 16) {
+            const int64_t t1 = ggml_time_us();
+            if (appl_prev_end) { appl_gap += (appl_t0 - appl_prev_end) / 1000.0; appl_dec += (t1 - appl_t0) / 1000.0; appl_n++; }
+            appl_prev_end = t1;
+            if (appl_n && appl_n % 50 == 0) SRV_INF("appllama cycle: target decode %.2f ms, gap before it %.2f ms (n=%lld, batch %d)\n",
+                    appl_dec / appl_n, appl_gap / appl_n, (long long) appl_n, (int) batch.view.size());
+        } else if (appl_t) {
+            appl_prev_end = 0;
+        }
 
         if (ret != 0) {
             {
