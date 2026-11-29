@@ -493,10 +493,26 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// appllama tape mode: fill the tape inputs before s_copy consumes the rollback indices
+static void appl_set_tape_inputs(const llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx, int64_t n_rs) {
+    if (!inp->s_copy_tape) return;
+    GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy_tape->buffer) && ggml_backend_buffer_is_host(inp->tape_mask->buffer));
+    int32_t * idx  = (int32_t *) inp->s_copy_tape->data;
+    float   * mask = (float *) inp->tape_mask->data;
+    const uint32_t L = mctx->tape_len();
+    for (uint32_t i = 0; i < n_rs; ++i) {
+        idx[i] = mctx->s_copy_tape(i);
+        const uint32_t j = mctx->tape_replay(i);
+        for (uint32_t t = 0; t < L; ++t) mask[i*L + t] = t < j ? 1.0f : 0.0f;
+    }
+}
+
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
     const int64_t n_rs = mctx->get_n_rs();
+
+    appl_set_tape_inputs(this, mctx, n_rs);
 
     if (s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
@@ -1212,6 +1228,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
+    appl_set_tape_inputs(inp_rs.get(), mctx->get_recr(), n_rs);
+
     if (inp_rs->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
@@ -1257,6 +1275,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+
+    appl_set_tape_inputs(inp_rs.get(), mctx->get_recr(), n_rs);
 
     if (inp_rs->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
@@ -1314,6 +1334,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+
+    appl_set_tape_inputs(inp_rs.get(), mctx->get_recr(), n_rs);
 
     if (inp_rs->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
@@ -4083,6 +4105,15 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
+    if (mctx_cur->is_tape()) {
+        inp->s_copy_tape = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+        ggml_set_input(inp->s_copy_tape);
+        ggml_set_name(inp->s_copy_tape, "rs_s_copy_tape");
+        inp->tape_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, mctx_cur->tape_len(), n_rs);
+        ggml_set_input(inp->tape_mask);
+        ggml_set_name(inp->tape_mask, "rs_tape_mask");
+    }
+
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
 
@@ -4634,6 +4665,8 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+
+    appl_set_tape_inputs(inp_rs.get(), mctx->get_recr(), n_rs);
 
     if (inp_rs->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));

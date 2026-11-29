@@ -311,6 +311,11 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // appllama tape mode (llama_memory_recurrent::tape): the delta-net state rows to read and, per cell, a mask of the
+    // tape tokens to fold in (1 for the accepted ones)
+    ggml_tensor * s_copy_tape = nullptr; // I32 [n_rs]
+    ggml_tensor * tape_mask   = nullptr; // F32 [tape_len, n_rs]
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse

@@ -77,6 +77,14 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // appllama (APPLLAMA_RS_TAPE=1): the delta-net state is not snapshotted per token. Its rows hold two planes, the
+    // state after the last ubatch (0) and the state before it (1), and the tape t_l keeps that ubatch's delta-net inputs
+    // (k, v, gate, beta) per token; a rollback reads plane 1 and folds the accepted tokens back in from the tape.
+    // The conv state keeps its snapshots (a row is small).
+    bool tape = false;
+    uint32_t tape_len() const { return n_rs_seq + 1; }
+    uint32_t tape_row() const;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -95,6 +103,9 @@ public:
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
         uint32_t rs_max = 0;
+
+        // tape: the tokens of the ubatch before the current one (its tape is what a rollback replays)
+        uint32_t tape_prev = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -118,6 +129,7 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    std::vector<ggml_tensor *> t_l;   // tape
 
 private:
     //const llama_model & model;
@@ -186,6 +198,14 @@ public:
     ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    // tape mode: the delta-net state row a cell reads (plane 1 when it rolls back) and the tape tokens to fold in;
+    // call before s_copy, which consumes the rollback index
+    bool     is_tape() const;
+    uint32_t tape_len() const;
+    ggml_tensor * get_t_l(int32_t il) const;
+    int32_t  s_copy_tape(int i) const;
+    uint32_t tape_replay(int i) const;
 
 private:
     const llama_memory_status status;

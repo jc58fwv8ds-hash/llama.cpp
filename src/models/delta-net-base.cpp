@@ -505,6 +505,56 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return output;
     }
 
+    if (mctx_cur->is_tape()) {
+        // appllama tape mode (llama_memory_recurrent::tape): s is the state the cell reads - after the last ubatch, or
+        // before it when the cell rolls back. Fold in the accepted tokens of the last ubatch from its tape (the others
+        // are masked to gate 0 and beta 0, an identity update, so the graph keeps one shape), run this ubatch, and keep
+        // the state before it (plane 1), the state after it (plane 0) and its inputs (the tape).
+        ggml_tensor * tape = mctx_cur->get_t_l(il);
+        const int64_t L    = mctx_cur->tape_len();
+        const int64_t S_k  = k->ne[0], H_k = k->ne[1];
+        const int64_t row  = tape->ne[0];
+        GGML_ASSERT(row == S_k*H_k + S_v*H_v + 2*H_v);
+        const size_t rb = ggml_row_size(tape->type, row);
+        const size_t o0 = (size_t) kv_head * L * rb;
+        const size_t ov = ggml_row_size(tape->type, S_k*H_k), og = ggml_row_size(tape->type, S_k*H_k + S_v*H_v);
+        const size_t ob = og + ggml_row_size(tape->type, H_v);
+
+        ggml_tensor * tk = ggml_view_4d(ctx0, tape, S_k, H_k, L, n_seqs, ggml_row_size(tape->type, S_k), rb, L*rb, o0);
+        ggml_tensor * tv = ggml_view_4d(ctx0, tape, S_v, H_v, L, n_seqs, ggml_row_size(tape->type, S_v), rb, L*rb, o0 + ov);
+        ggml_tensor * tg = ggml_view_4d(ctx0, tape, 1, H_v, L, n_seqs, ggml_row_size(tape->type, 1), rb, L*rb, o0 + og);
+        ggml_tensor * tb = ggml_view_4d(ctx0, tape, 1, H_v, L, n_seqs, ggml_row_size(tape->type, 1), rb, L*rb, o0 + ob);
+        ggml_tensor * mask = ggml_view_4d(ctx0, inp->tape_mask, 1, 1, L, n_seqs,
+                inp->tape_mask->nb[0], inp->tape_mask->nb[0], inp->tape_mask->nb[1], 0);
+        tg = ggml_mul(ctx0, tg, mask);   // gate 0 and beta 0 for the tokens not accepted: an identity update
+        tb = ggml_mul(ctx0, tb, mask);
+        const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+        // fold the accepted tokens in (k and v straight from the tape rows: the kernel takes strided rows); the folded
+        // state goes to plane 1 (the state before this ubatch), and this ubatch reads it from there
+        auto folded = build_delta_net(tk, tk, tv, tg, tb, s, il);
+        ggml_tensor * base = ggml_cpy(ctx0, folded.second,
+                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], ((size_t) mem_size + kv_head) * row_size));
+        ggml_build_forward_expand(gf, base);
+        ggml_tensor * s_base = ggml_reshape_4d(ctx0, base, S_v, S_v, H_v, n_seqs);
+        cb(s_base, "state_folded", il);
+
+        auto attn_out = build_delta_net(q, k, v, g, b, s_base, il);
+        ggml_tensor * output    = attn_out.first;
+        ggml_tensor * new_state = attn_out.second;
+        cb(output, "attn_output", il);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
+                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head * row_size)));
+        if (n_seq_tokens <= L) {
+            const size_t ot = o0;
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, k, ggml_view_4d(ctx0, tape, S_k, H_k, n_seq_tokens, n_seqs, ggml_row_size(tape->type, S_k), rb, L*rb, ot)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, v, ggml_view_4d(ctx0, tape, S_v, H_v, n_seq_tokens, n_seqs, ggml_row_size(tape->type, S_v), rb, L*rb, ot + ov)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, g, ggml_view_4d(ctx0, tape, 1, H_v, n_seq_tokens, n_seqs, ggml_row_size(tape->type, 1), rb, L*rb, ot + og)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, b, ggml_view_4d(ctx0, tape, 1, H_v, n_seq_tokens, n_seqs, ggml_row_size(tape->type, 1), rb, L*rb, ot + ob)));
+        }
+        return output;
+    }
+
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 
