@@ -4196,3 +4196,37 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }
+
+
+// appllama: see llama.h
+bool llama_model_appl_mtp_vocab(llama_model * model, const int32_t * ids, int32_t n_ids) {
+    ggml_tensor * head = nullptr;
+    for (const auto & layer : model->layers) {
+        if (layer.nextn.shared_head_head) { head = layer.nextn.shared_head_head; break; }
+    }
+    if (!head) head = model->output;
+    if (!head || !head->buffer || n_ids <= 0) return false;
+    const int64_t n_vocab = head->ne[1];
+    const size_t row = head->nb[1];
+
+    ggml_init_params ip = { 4*ggml_tensor_overhead(), nullptr, true };
+    model->appl_mtp_ctx = ggml_init(ip);
+    model->appl_mtp_head = ggml_new_tensor_2d(model->appl_mtp_ctx, head->type, head->ne[0], n_ids);
+    model->appl_mtp_ids  = ggml_new_tensor_1d(model->appl_mtp_ctx, GGML_TYPE_I32, n_ids);
+    model->appl_mtp_neg  = ggml_new_tensor_2d(model->appl_mtp_ctx, GGML_TYPE_F32, 1, n_vocab);
+    model->appl_mtp_buf = ggml_backend_alloc_ctx_tensors_from_buft(model->appl_mtp_ctx, ggml_backend_buffer_get_type(head->buffer));
+    if (!model->appl_mtp_buf) { model->appl_mtp_head = nullptr; return false; }
+    ggml_backend_buffer_set_usage(model->appl_mtp_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> rows((size_t) n_ids * row);
+    for (int32_t i = 0; i < n_ids; i++) {
+        GGML_ASSERT(ids[i] >= 0 && ids[i] < n_vocab);
+        ggml_backend_tensor_get(head, rows.data() + (size_t) i*row, (size_t) ids[i]*row, row);
+    }
+    ggml_backend_tensor_set(model->appl_mtp_head, rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(model->appl_mtp_ids, ids, 0, (size_t) n_ids*sizeof(int32_t));
+    std::vector<float> neg(n_vocab, -INFINITY);
+    ggml_backend_tensor_set(model->appl_mtp_neg, neg.data(), 0, neg.size()*sizeof(float));
+    LLAMA_LOG_INFO("%s: MTP drafter head restricted to %d of %lld tokens (%.1f MiB)\n", __func__, n_ids, (long long) n_vocab, rows.size()/1048576.0);
+    return true;
+}

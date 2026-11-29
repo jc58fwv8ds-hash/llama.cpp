@@ -677,7 +677,15 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    if (model.appl_mtp_head && cur->ne[1] == 1 && !head_s) {
+        // appllama: score the restricted vocabulary alone, the rest of the logits at -inf
+        ggml_tensor * sub  = ggml_mul_mat(ctx0, model.appl_mtp_head, cur);                   // [n_ids, 1]
+        ggml_tensor * full = ggml_dup(ctx0, model.appl_mtp_neg);                             // [1, n_vocab]
+        full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]), model.appl_mtp_ids);
+        cur = ggml_reshape_2d(ctx0, full, full->ne[1], 1);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

@@ -1609,6 +1609,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
     {
+        // appllama: APPLLAMA_MTP_VOCAB=FILE (int32 token ids) restricts the drafter's head to those tokens
+        if (const char * vf = getenv("APPLLAMA_MTP_VOCAB")) {
+            FILE * f = fopen(vf, "rb");
+            if (f) {
+                std::vector<int32_t> ids;
+                int32_t id;
+                while (fread(&id, 4, 1, f) == 1) ids.push_back(id);
+                fclose(f);
+                llama_model * m = const_cast<llama_model *>(llama_get_model(this->params.ctx_dft));
+                if (!llama_model_appl_mtp_vocab(m, ids.data(), (int32_t) ids.size())) LOG_WRN("appllama: MTP vocabulary not applied\n");
+            }
+        }
+
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");

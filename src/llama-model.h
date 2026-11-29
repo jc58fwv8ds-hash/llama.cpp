@@ -780,6 +780,13 @@ struct llama_rope_params {
 };
 
 struct llama_model {
+    // appllama: the MTP drafter's restricted head (llama_model_appl_mtp_vocab)
+    ggml_tensor * appl_mtp_head = nullptr;   // [n_embd, n_ids], the LM head's type
+    ggml_tensor * appl_mtp_ids  = nullptr;   // I32 [n_ids]
+    ggml_tensor * appl_mtp_neg  = nullptr;   // F32 [1, n_vocab], -inf
+    ggml_context * appl_mtp_ctx = nullptr;
+    ggml_backend_buffer_t appl_mtp_buf = nullptr;
+
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
