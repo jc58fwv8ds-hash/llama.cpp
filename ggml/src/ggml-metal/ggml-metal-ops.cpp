@@ -2907,11 +2907,18 @@ static int appl_mm16_nsg() {
     return n == 2 || n == 4 || n == 8 ? n : 0;
 }
 
+// iq2_xxs few-token products with the prefetching kernel (kernel_appl_pf16_iq2_xxs), from 3 tokens; APPLLAMA_PF16=0 off
+static bool appl_pf16() {
+    static const bool on = [] { const char * e = getenv("APPLLAMA_PF16"); return !e || strcmp(e, "0") != 0; }();
+    return on;
+}
+
 static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor) {
     static const int min_rows = [] { const char * e = getenv("APPLLAMA_MM16_MIN"); return e ? atoi(e) : 9; }();
     const ggml_tensor * a = op->src[0], * b = op->src[1];
+    const int rmin = a->type == GGML_TYPE_IQ2_XXS && appl_pf16() ? 3 : min_rows;
     return has_tensor && appl_mm16_nsg() > 0 && (appl_mv_ext_type(a->type) || a->type == GGML_TYPE_Q8_0) &&
-        b->type == GGML_TYPE_F32 && b->ne[1] >= min_rows && b->ne[1] <= 64 && b->ne[2] == 1 && b->ne[3] == 1 &&
+        b->type == GGML_TYPE_F32 && b->ne[1] >= rmin && b->ne[1] <= 64 && b->ne[2] == 1 && b->ne[3] == 1 &&
         a->ne[2] == 1 && a->ne[3] == 1 && a->ne[0] % 64 == 0 && a->nb[0] == ggml_type_size(a->type) &&
         b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0 && ggml_is_contiguous(op);
 }
@@ -2929,11 +2936,14 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     // up to 64 tokens: NR blocks of 16 (17..64-token verification went to the 128-token prompt tiles: 498 ms at 17)
     const int64_t N = op->src[1]->ne[1];
     const int NR = N <= 16 ? 1 : N <= 32 ? 2 : 4;
-    if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_4_64_r%d", NR);
+    // the prefetching kernel: 8-token tiles up to 8 tokens, then 16-token blocks; it keeps a 32-wide step (half the stage)
+    const bool pf = tab && appl_pf16();
+    if (pf)               snprintf(name, sizeof(name), "kernel_appl_pf16_iq2_xxs_4_32_r%d", N <= 8 ? 0 : NR);
+    else if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_4_64_r%d", NR);
     else             snprintf(name, sizeof(name), "kernel_appl_sg16_%s_4_r%d", ggml_type_name(op->src[0]->type), NR);
     GGML_UNUSED(nsg);
     const int nsg_k = 4;
-    const size_t smem = std::max((size_t) nsg_k*32*64*sizeof(uint16_t), (size_t) nsg_k*16*NR*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
+    const size_t smem = std::max((size_t) nsg_k*32*(pf ? 32 : 64)*sizeof(uint16_t), (size_t) nsg_k*16*NR*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
