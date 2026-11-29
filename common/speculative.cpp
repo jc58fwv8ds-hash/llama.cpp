@@ -1682,6 +1682,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 c.reserve((size_t) (this->params.n_max + 1) * n_embd);
             }
         }
+        // appllama: APPLLAMA_MTP_NMAX caps the MTP drafts on their own, so a lookup drafter before them can draft long
+        // (--spec-draft-n-max) while MTP stays at the length that pays for its sequential steps
+        if (const char * e = getenv("APPLLAMA_MTP_NMAX")) this->params.n_max = std::min(this->params.n_max, atoi(e));
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
