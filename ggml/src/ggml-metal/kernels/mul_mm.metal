@@ -73,7 +73,7 @@ kernel void kernel_mul_mm(
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
     // Accumulate partial results over K dimension
     for (int loop_k = 0; loop_k < K; loop_k += N_MM_NK_TOTAL) {
@@ -1209,5 +1209,185 @@ APPL_I8(iq4_xs,  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
 APPL_I8(q2_K,    block_q2_K,    QK_NL, dequantize_q2_K)
 APPL_I8(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K)
 APPL_I8(q8_0,    block_q8_0,    2,     dequantize_q8_0)
+
+
+#ifndef APPL_SG16_LD
+#define APPL_SG16_LD 32
+#endif
+// the tokens of a few-token product as half [16][K], rows past N zero (the matrix units take half at full rate, f32 at a quarter)
+kernel void kernel_appl_act16(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcB,
+        device       half * xh,
+        uint2 tg  [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const int K = args.ne00, N = args.ne1, n = tg.y;
+    const int k = (tg.x*256 + tid)*4;
+    if (k >= K) return;
+    half4 v = half4(0.0h);
+    if (n < N) v = half4(*((device const float4 *)(srcB + args.nb11 * n + k*sizeof(float))));
+    *((device half4 *)(xh + (size_t) n*K + k)) = v;
+}
+
+// appllama (M5) few-token product, v2: every simdgroup works alone on 32 weight rows (no threadgroup barrier). Per
+// 32-input step, lane l dequantizes row l's 32 weights into the simdgroup's stage (two alternating stages), and the
+// simdgroup runs a 16-token matmul2d on the matrix units with the tokens read straight from src1 (f32).
+template<int NSG, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+kernel void kernel_appl_sg16(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char  * srcA,
+        device const half  * xh,
+        device       char  * dst,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr int R = 16, C = 32, KS = 32, LD = APPL_SG16_LD;   // LD: stage row stride (halves), off the 64-byte bank period
+    const int K = args.ne00, M = args.ne0, N = args.ne1;
+    // NSG simdgroups share the 32 rows and split K; their sums meet in threadgroup memory at the end
+    const int c0 = tgpig.x*C;
+    threadgroup half * st = (threadgroup half *) shmem + sgitg*2*C*LD;
+
+    auto in = tensor((device half *) xh, dextents<int32_t, 2>(K, R), array<int32_t, 2>({1, K}));   // [16][K], zero rows past N
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> s0(st,          dextents<int32_t, 2>(KS, C), array<int32_t, 2>({1, LD}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> s1(st + C*LD,   dextents<int32_t, 2>(KS, C), array<int32_t, 2>({1, LD}));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(R, C, KS, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = in.template slice<KS, R>(0, 0);
+    auto b0 = s0.template slice<KS, C>(0, 0);
+    auto b1 = s1.template slice<KS, C>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort e = 0; e < acc.get_capacity(); e++) acc[e] = 0.0f;
+
+    device const block_q * rp = (device const block_q *)(srcA + args.nb01 * min(c0 + (int) lane, M - 1));
+    const int nsteps = K / KS;
+    for (int s = sgitg*nsteps/NSG; s < (sgitg + 1)*nsteps/NSG; s++) {
+        threadgroup half * buf = st + (s & 1)*C*LD + lane*LD;
+        float4x4 v;
+        dequantize_func(rp + (2*s)/nl, (2*s) % nl, v);
+        FOR_UNROLL (short r = 0; r < 4; r++) ((threadgroup half4 *) buf)[r] = half4(v[r]);
+        dequantize_func(rp + (2*s + 1)/nl, (2*s + 1) % nl, v);
+        FOR_UNROLL (short r = 0; r < 4; r++) ((threadgroup half4 *) buf)[4 + r] = half4(v[r]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = in.template slice<KS, R>(s*KS, 0);
+        if (s & 1) op.run(a, b1, acc); else op.run(a, b0, acc);
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+    constexpr int CAPN = 16;   // elements per lane of a 16x32 float destination
+    if (NSG > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) red[((sgitg - 1)*CAPN + e)*32 + lane] = acc[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) return;
+        for (int g = 0; g < NSG - 1; g++) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) acc[e] += red[(g*CAPN + e)*32 + lane];
+    }
+    device float * D = (device float *) dst;
+    for (ushort e = 0; e < acc.get_capacity(); e++) {
+        if (!acc.is_valid_element(e)) continue;
+        auto i = acc.get_multidimensional_index(e);
+        const int m = c0 + i[0], n = i[1];
+        if (n < N && m < M) D[(size_t) n * M + m] = acc[e];
+    }
+}
+
+#define APPL_SG16_V(T, NSG, BLOCK, NL, DEQ) \
+template [[host_name("kernel_appl_sg16_" #T "_" #NSG)]] kernel void kernel_appl_sg16<NSG, BLOCK, NL, DEQ>( \
+    constant ggml_metal_kargs_mul_mm &, device const char *, device const half *, device char *, threadgroup char *, uint3, ushort, ushort);
+#define APPL_SG16(T, BLOCK, NL, DEQ) APPL_SG16_V(T, 2, BLOCK, NL, DEQ) APPL_SG16_V(T, 4, BLOCK, NL, DEQ) APPL_SG16_V(T, 8, BLOCK, NL, DEQ)
+
+APPL_SG16(iq2_xxs, block_iq2_xxs, QK_NL, dequantize_iq2_xxs)
+APPL_SG16(iq2_xs,  block_iq2_xs,  QK_NL, dequantize_iq2_xs)
+APPL_SG16(iq2_s,   block_iq2_s,   QK_NL, dequantize_iq2_s)
+APPL_SG16(iq3_xxs, block_iq3_xxs, QK_NL, dequantize_iq3_xxs)
+APPL_SG16(iq3_s,   block_iq3_s,   QK_NL, dequantize_iq3_s)
+APPL_SG16(iq1_s,   block_iq1_s,   QK_NL, dequantize_iq1_s)
+APPL_SG16(iq1_m,   block_iq1_m,   QK_NL, dequantize_iq1_m)
+APPL_SG16(iq4_xs,  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
+APPL_SG16(q2_K,    block_q2_K,    QK_NL, dequantize_q2_K)
+APPL_SG16(q3_K,    block_q3_K,    QK_NL, dequantize_q3_K)
+APPL_SG16(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K)
+APPL_SG16(q5_K,    block_q5_K,    QK_NL, dequantize_q5_K)
+APPL_SG16(q6_K,    block_q6_K,    QK_NL, dequantize_q6_K)
+APPL_SG16(q8_0,    block_q8_0,    2,     dequantize_q8_0)
+
+
+// v2 for iq2_xxs with its grid and sign tables in threadgroup memory: lane l decodes row l's 32 weights of a step (four
+// 8-weight grid entries) - the constant-memory tables serialize when the 32 lanes index them at 32 places
+template<int NSG>
+kernel void kernel_appl_sg16_iq2_xxs_tab(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char  * srcA,
+        device const half  * xh,
+        device       char  * dst,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr int R = 16, C = 32, KS = 32, LD = APPL_SG16_LD;   // LD: stage row stride (halves), off the 64-byte bank period
+    const int K = args.ne00, M = args.ne0, N = args.ne1;
+    const int c0 = tgpig.x*C;
+    threadgroup uint64_t * sgr = (threadgroup uint64_t *) shmem;            // 256 grid entries
+    threadgroup uint8_t  * ssg = (threadgroup uint8_t *)(sgr + 256);         // 128 sign patterns
+    threadgroup half     * st  = (threadgroup half *)(shmem + 256*8 + 128) + sgitg*2*C*LD;
+    for (int i = sgitg*32 + lane; i < 256; i += NSG*32) sgr[i] = iq2xxs_grid[i];
+    for (int i = sgitg*32 + lane; i < 128; i += NSG*32) ssg[i] = ksigns_iq2xs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto in = tensor((device half *) xh, dextents<int32_t, 2>(K, R), array<int32_t, 2>({1, K}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> s0(st,        dextents<int32_t, 2>(KS, C), array<int32_t, 2>({1, LD}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> s1(st + C*LD, dextents<int32_t, 2>(KS, C), array<int32_t, 2>({1, LD}));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(R, C, KS, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = in.template slice<KS, R>(0, 0);
+    auto b0 = s0.template slice<KS, C>(0, 0);
+    auto b1 = s1.template slice<KS, C>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort e = 0; e < acc.get_capacity(); e++) acc[e] = 0.0f;
+
+    device const block_iq2_xxs * rb = (device const block_iq2_xxs *)(srcA + args.nb01 * min(c0 + (int) lane, M - 1));
+    const int nsteps = K / KS;
+    for (int s = sgitg*nsteps/NSG; s < (sgitg + 1)*nsteps/NSG; s++) {
+        threadgroup half4 * buf = (threadgroup half4 *)(st + (s & 1)*C*LD + lane*LD);
+        device const block_iq2_xxs * xb = rb + s/8;
+        device const ushort * q2 = xb->qs + 4*(s % 8);                       // 4 grid indices, then signs and scale (2-byte aligned)
+        const uint2 q = uint2(q2[0] | ((uint) q2[1] << 16), q2[2] | ((uint) q2[3] << 16));
+        const float d = (float) xb->d * (0.5f + (q.y >> 28)) * 0.25f;
+        FOR_UNROLL (short l = 0; l < 4; l++) {
+            const uint64_t g = sgr[(q.x >> 8*l) & 0xFF];
+            const uint8_t sg = ssg[(q.y >> 7*l) & 127];
+            const uchar4 g0 = as_type<uchar4>((uint) g), g1 = as_type<uchar4>((uint)(g >> 32));
+            const half4 s0v = select(half4(1.0h), half4(-1.0h), bool4(sg & 1, sg & 2, sg & 4, sg & 8));
+            const half4 s1v = select(half4(1.0h), half4(-1.0h), bool4(sg & 16, sg & 32, sg & 64, sg & 128));
+            buf[2*l + 0] = (half4)(d * float4(g0)) * s0v;
+            buf[2*l + 1] = (half4)(d * float4(g1)) * s1v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = in.template slice<KS, R>(s*KS, 0);
+        if (s & 1) op.run(a, b1, acc); else op.run(a, b0, acc);
+    }
+
+    threadgroup float * red = (threadgroup float *)(shmem + 256*8 + 128);
+    constexpr int CAPN = 16;
+    if (NSG > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) red[((sgitg - 1)*CAPN + e)*32 + lane] = acc[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) return;
+        for (int g = 0; g < NSG - 1; g++) for (ushort e = 0; e < acc.get_capacity() && e < CAPN; e++) acc[e] += red[(g*CAPN + e)*32 + lane];
+    }
+    device float * D = (device float *) dst;
+    for (ushort e = 0; e < acc.get_capacity(); e++) {
+        if (!acc.is_valid_element(e)) continue;
+        auto i = acc.get_multidimensional_index(e);
+        const int m = c0 + i[0], n = i[1];
+        if (n < N && m < M) D[(size_t) n * M + m] = acc[e];
+    }
+}
+#define APPL_SG16T(NSG) template [[host_name("kernel_appl_sg16t_iq2_xxs_" #NSG)]] kernel void kernel_appl_sg16_iq2_xxs_tab<NSG>( \
+    constant ggml_metal_kargs_mul_mm &, device const char *, device const half *, device char *, threadgroup char *, uint3, ushort, ushort);
+APPL_SG16T(2) APPL_SG16T(4) APPL_SG16T(8)
 
 #endif // GGML_METAL_HAS_TENSOR (appllama int8)

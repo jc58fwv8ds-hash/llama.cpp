@@ -2791,12 +2791,84 @@ static bool appl_i8_applies(const ggml_tensor * op) {
         a->nb[0] == ggml_type_size(a->type) && b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0;  // rows may be strided (a K-slice view)
 }
 
+static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor);
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
+    if (op->op == GGML_OP_MUL_MAT && appl_mm16_applies(op, true)) return GGML_PAD(16*op->src[0]->ne[0]*sizeof(uint16_t), 16);
     if (!appl_i8_applies(op)) return 0;
     const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
     const int64_t Npad = (N + 127) / 128 * 128;
     const int64_t S = appl_i8_nseg(K);
     return GGML_PAD(M*S*sizeof(float), 16) + GGML_PAD(Npad*S*sizeof(float), 16) + GGML_PAD(Npad*K, 16);
+}
+
+
+static bool appl_mv_ext() {
+    static const bool on = [] { const char * e = getenv("APPLLAMA_MV_EXT"); return !e || strcmp(e, "0") != 0; }();
+    return on;
+}
+
+static bool appl_mv_ext_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// appllama: 9..16-token products (speculative verification) on the matrix units (kernel_appl_sg16): the tokens are
+// staged once as half (the matrix units take an f32 operand at a quarter of their rate), then each 32 weight rows are
+// dequantized once per 32-input step and multiplied with all tokens. APPLLAMA_MM16 = simdgroups per 32 rows (default
+// 4, splitting K), 0 = off; APPLLAMA_MM16_MIN = the fewest tokens (default 9: below, the few-row MMA kernels win).
+static int appl_mm16_nsg() {
+    static const int n = [] { const char * e = getenv("APPLLAMA_MM16"); return e ? atoi(e) : 4; }();
+    return n == 2 || n == 4 || n == 8 ? n : 0;
+}
+
+static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor) {
+    static const int min_rows = [] { const char * e = getenv("APPLLAMA_MM16_MIN"); return e ? atoi(e) : 9; }();
+    const ggml_tensor * a = op->src[0], * b = op->src[1];
+    return has_tensor && appl_mm16_nsg() > 0 && (appl_mv_ext_type(a->type) || a->type == GGML_TYPE_Q8_0) &&
+        b->type == GGML_TYPE_F32 && b->ne[1] >= min_rows && b->ne[1] <= 16 && b->ne[2] == 1 && b->ne[3] == 1 &&
+        a->ne[2] == 1 && a->ne[3] == 1 && a->ne[0] % 32 == 0 && a->nb[0] == ggml_type_size(a->type) &&
+        b->nb[0] == sizeof(float) && b->nb[1] % 16 == 0 && ggml_is_contiguous(op);
+}
+
+static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const int nsg = appl_mm16_nsg();
+    ggml_metal_kargs_mul_mm args = {};
+    args.ne00 = op->src[0]->ne[0]; args.nb01 = op->src[0]->nb[1]; args.nb11 = op->src[1]->nb[1];
+    args.ne0  = op->ne[0];         args.ne1  = op->ne[1];
+    // iq2_xxs (the most common type of Saluki's weights) with its tables in threadgroup memory
+    const bool tab = op->src[0]->type == GGML_TYPE_IQ2_XXS;
+    char name[128];
+    if (tab) snprintf(name, sizeof(name), "kernel_appl_sg16t_iq2_xxs_%d", nsg);
+    else     snprintf(name, sizeof(name), "kernel_appl_sg16_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+    const size_t smem = std::max((size_t) nsg*2*32*32*sizeof(uint16_t), (size_t) nsg*16*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
+    auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
+    if (!pc.pipeline) pc = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act16", "kernel_appl_act16", nullptr);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
+    bid_xh.offs += ggml_nbytes(op);     // [16][K] half, from ggml_metal_op_mul_mat_extra_appl
+    ggml_metal_encoder_set_pipeline(enc, pc);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne00/4 + 255)/256, 16, 1, 256, 1, 1);
+    ggml_metal_encoder_memory_barrier(enc);
+    ggml_metal_encoder_set_pipeline(enc, p);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (op->src[0]->ne[1] + 31)/32, 1, 1, nsg*32, 1, 1);
+    return 1;
 }
 
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
@@ -2811,7 +2883,13 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    const bool appl_small = appl_mv_ext() && appl_mv_ext_type(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[1]->ne[1] == 2 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+        op->src[0]->ne[0] % 128 == 0;   // 2 tokens: the extended mat-vec kernel (measured 362 vs 455 us); 3+ lose
+    if (appl_mm16_applies(op, props_dev->has_tensor)) {
+        return appl_mm16(ctx, op);
+    }
+    if (!appl_small && props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
@@ -2858,7 +2936,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
            op->src[0]->type == GGML_TYPE_Q2_K ||
            op->src[0]->type == GGML_TYPE_Q3_K ||
            false) && (ne11 >= 4 && ne11 <= 8)
-         )
+         ) ||
+         // appllama (M5): IQ and K weights in small batches (decode verify blocks), read once for up to 16 rows
+         (appl_mv_ext() && appl_mv_ext_type(op->src[0]->type) && ne11 >= 2 && ne11 <= 16 && ne12 == 1 && ne13 == 1)
         )
        ) {
         // TODO: determine the optimal parameters based on grid utilization
@@ -2886,6 +2966,9 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
               int16_t r1ptg  = 4;                 // num src1 rows per threadgroup
 
         // note: not sure how optimal are those across all different hardware. there might be something cleverer
+        if (appl_mv_ext() && appl_mv_ext_type(op->src[0]->type)) {
+            r1ptg = (int16_t) ne11;   // the whole block in one threadgroup row: each weight block is read once
+        } else
         switch (ne11) {
             case 2:
                 r1ptg = 2; break;

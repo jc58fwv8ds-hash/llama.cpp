@@ -20,17 +20,25 @@ static ggml_type type_by_name(const char * n) {
 }
 
 static std::vector<float> run(ggml_backend_t be, ggml_type ta, int M, int N, int K, const std::vector<uint8_t> & qa, const std::vector<float> & b) {
-    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    const int nrep = getenv("PERF_ONLY") ? 20 : 1;   // perf: 20 products in one graph, so launch overhead is spread
+    ggml_init_params ip = { (8 + 2*nrep)*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * A = ggml_new_tensor_2d(ctx, ta, K, M);
     ggml_tensor * B = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
     ggml_tensor * C = ggml_mul_mat(ctx, A, B);
     ggml_cgraph * g = ggml_new_graph(ctx);
     ggml_build_forward_expand(g, C);
+    for (int r = 1; r < nrep; r++) ggml_build_forward_expand(g, ggml_mul_mat(ctx, A, B));
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
     ggml_backend_tensor_set(A, qa.data(), 0, qa.size());
     ggml_backend_tensor_set(B, b.data(), 0, b.size()*sizeof(float));
     ggml_backend_graph_compute(be, g);
+    if (getenv("PERF_ONLY") && strcmp(ggml_backend_name(be), "CPU") != 0) {
+        int reps = 30; auto t0 = ggml_time_us();
+        for (int r = 0; r < reps; r++) ggml_backend_graph_compute(be, g);
+        double us = (ggml_time_us() - t0) / (double) reps / 20.0;
+        printf("%s M=%d N=%d K=%d: %.1f us  %.2f TFLOPS  %.0f GB/s weights\n", ggml_type_name(ta), M, N, K, us, 2.0*M*N*K/us/1e6, (double) ggml_row_size(ta, K)*M/us/1e3);
+    }
     std::vector<float> c((size_t) M*N);
     ggml_backend_tensor_get(C, c.data(), 0, c.size()*sizeof(float));
     ggml_backend_buffer_free(buf);
@@ -53,6 +61,7 @@ int main(int argc, char ** argv) {
     ggml_quantize_chunk(ta, af.data(), qa.data(), 0, M, K, imat);
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    if (getenv("PERF_ONLY")) { ggml_time_init(); run(gpu, ta, M, N, K, qa, b); return 0; }
     auto rc = run(cpu, ta, M, N, K, qa, b);
     auto rg = run(gpu, ta, M, N, K, qa, b);
     double se = 0, s0 = 0; size_t bad = 0;
