@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <array>
 
 //
 // llama_memory_recurrent
@@ -82,6 +83,12 @@ public:
     // (k, v, gate, beta) per token; a rollback reads plane 1 and folds the accepted tokens back in from the tape.
     // The conv state keeps its snapshots (a row is small).
     bool tape = false;
+    // per seq: the rollback the next ubatch folds in from the tape (set with rs_idx, and by a restored state)
+    std::vector<uint32_t> tape_r;
+    // filled by state_write for state_write_data: the delta-net rows to save (plane 1 while a fold is pending) and,
+    // per saved cell, its cell index, pending rollback and tape length
+    mutable std::vector<uint32_t> appl_s_rows;
+    mutable std::vector<std::array<uint32_t, 3>> appl_tape_meta;
     uint32_t tape_len() const { return n_rs_seq + 1; }
     uint32_t tape_row() const;
 

@@ -36,6 +36,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq = n_rs_seq;
     this->tape = n_rs_seq > 0 && getenv("APPLLAMA_RS_TAPE") && atoi(getenv("APPLLAMA_RS_TAPE")) != 0;
     rs_idx.assign(n_seq_max, 0);
+    tape_r.assign(n_seq_max, 0);
 
     cells.clear();
     cells.resize(mem_size);
@@ -427,6 +428,7 @@ llama_pos llama_memory_recurrent::seq_pos_max(llama_seq_id seq_id) const {
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     if (seq_id < 0) {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        std::fill(tape_r.begin(), tape_r.end(), 0);
         return;
     }
 
@@ -436,6 +438,7 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     GGML_ASSERT(idx <= n_rs_seq);
 
     rs_idx[seq_id] = idx;
+    tape_r[seq_id] = idx;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
@@ -789,6 +792,8 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    appl_s_rows.clear();
+    appl_tape_meta.clear();
     GGML_UNUSED(flags);
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
@@ -825,9 +830,14 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                 }
             }
 
-            if (tape && rs_idx_cur > 0) {
-                // the state after a rollback exists only once the next ubatch folds the tape in
-                GGML_ABORT("appllama tape: cannot save a recurrent state with a pending rollback");
+            if (tape) {
+                // the delta-net state after a pending rollback exists only once the next ubatch folds the tape in:
+                // save the state before the last ubatch (plane 1) with the tape, and restore the pending fold
+                const uint32_t src_cell = cell.src >= 0 ? (uint32_t) cell.src : i;
+                uint32_t tr = 0;
+                for (const llama_seq_id sq : cell.seq_id) if (sq >= 0 && (size_t) sq < tape_r.size()) tr = tape_r[sq];
+                appl_s_rows.push_back((tr > 0 && cell.tape_prev > 0 ? size : 0) + src_cell);
+                appl_tape_meta.push_back({ src_cell, cell.tape_prev > 0 ? tr : 0, cell.tape_prev });
             }
             const uint32_t cell_id = rs_idx_cur * size + (cell.src >= 0 ? cell.src : (int32_t) i);
             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
@@ -900,7 +910,10 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     }
 
     if (n_rs_seq != 0) {
-        set_rs_idx(seq_id, 0);
+        // a restored state reads plane 0 (its conv state is the rolled-back one); a pending delta-net fold restored
+        // with it (tape_r) stays
+        if (seq_id < 0) std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        else if ((size_t) seq_id < rs_idx.size()) rs_idx[seq_id] = 0;
     }
 }
 
@@ -979,11 +992,24 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
+            if (tape) {
+                for (const uint32_t row : appl_s_rows) io.write_tensor(s_l[il], row * s_size_row, s_size_row);
+            } else {
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * s_size_row;
                 io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
             }
+            }
+        }
+        if (tape) {
+            // the tapes and the pending folds of the saved cells
+            const size_t tr = ggml_row_size(GGML_TYPE_F32, tape_row()) * tape_len();
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (t_l[il] == nullptr) continue;
+                for (const auto & m : appl_tape_meta) io.write_tensor(t_l[il], (size_t) m[0] * tr, tr);
+            }
+            for (const auto & m : appl_tape_meta) { io.write(&m[1], sizeof(uint32_t)); io.write(&m[2], sizeof(uint32_t)); }
         }
     } else {
         // When S tensor is transposed, we also need the element size and get the element ranges from each row
@@ -1254,6 +1280,32 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
 
+    if (tape && cell_count) {
+        // the tapes and pending folds saved with the state (state_write): a cell whose fold is pending got the state
+        // before its last ubatch, which goes to plane 1 for the next ubatch to fold the tape into
+        const size_t tr = ggml_row_size(GGML_TYPE_F32, tape_row()) * tape_len();
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (t_l[il] == nullptr) continue;
+            for (uint32_t c = 0; c < cell_count; ++c) io.read_tensor(t_l[il], (size_t) (head + c) * tr, tr);
+        }
+        std::vector<uint8_t> row;
+        for (uint32_t c = 0; c < cell_count; ++c) {
+            uint32_t r = 0, tp = 0;
+            io.read(&r, sizeof(r)); io.read(&tp, sizeof(tp));
+            auto & cell = cells[head + c];
+            cell.tape_prev = tp;
+            if (r == 0) continue;
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (s_l[il] == nullptr) continue;
+                const size_t sr = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                row.resize(sr);
+                ggml_backend_tensor_get(s_l[il], row.data(), (size_t) (head + c) * sr, sr);
+                ggml_backend_tensor_set(s_l[il], row.data(), (size_t) (size + head + c) * sr, sr);
+            }
+            for (const llama_seq_id sq : cell.seq_id) if (sq >= 0 && (size_t) sq < tape_r.size()) tape_r[sq] = r;
+        }
+    }
+
     return true;
 }
 
@@ -1385,7 +1437,7 @@ static uint32_t appl_tape_rollback(const llama_memory_recurrent * mem, uint32_t 
     const auto & cell = mem->cells[cell_idx];
     if (cell.seq_id.empty() || cell.tape_prev == 0) return 0;
     const llama_seq_id seq = *cell.seq_id.begin();
-    return seq >= 0 && (size_t) seq < mem->rs_idx.size() ? mem->rs_idx[seq] : 0;
+    return seq >= 0 && (size_t) seq < mem->tape_r.size() ? mem->tape_r[seq] : 0;
 }
 
 int32_t llama_memory_recurrent_context::s_copy_tape(int i) const {
@@ -1415,6 +1467,7 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
             idx = mem->rs_idx[seq];
             // reset rollback idx
             mem->rs_idx[seq] = 0;
+            if ((size_t) seq < mem->tape_r.size()) mem->tape_r[seq] = 0;
         }
     }
     return (int32_t)(idx * mem->size) + src0;

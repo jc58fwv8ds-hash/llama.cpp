@@ -1441,6 +1441,8 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    if (appl_mtp_buf) { ggml_backend_buffer_free(appl_mtp_buf); appl_mtp_buf = nullptr; }
+    if (appl_mtp_ctx) { ggml_free(appl_mtp_ctx); appl_mtp_ctx = nullptr; }
     for (auto * lora : loras) {
         delete lora;
     }
