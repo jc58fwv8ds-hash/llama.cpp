@@ -3052,6 +3052,51 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, nsg*32, 1, 1);
         return 1;
     }
+    // int8 matrix units for 3..32 tokens (activations int8 per token and 32 inputs); APPLLAMA_T32I8=1
+    static const bool i8 = [] { const char * e = getenv("APPLLAMA_T32I8"); return e && strcmp(e, "0") != 0; }();
+    // APPLLAMA_T32I8_SKIP: weight-name substrings kept on the half path (comma separated), e.g. "ffn_down"
+    static const std::string skip = [] { const char * e = getenv("APPLLAMA_T32I8_SKIP"); return std::string(e ? e : ""); }();
+    // up to 32 tokens: the 64-token kernel runs out of registers (126 + 240 bytes of stack) and loses 8% (33..64 stay half)
+    bool i8_here = i8 && N <= 32;
+    if (i8_here && !skip.empty()) {
+        size_t p0 = 0;
+        while (p0 <= skip.size()) {
+            size_t p1 = skip.find(',', p0); if (p1 == std::string::npos) p1 = skip.size();
+            const std::string part = skip.substr(p0, p1 - p0);
+            if (!part.empty() && strstr(appl_root(op->src[0])->name, part.c_str())) { i8_here = false; break; }
+            p0 = p1 + 1;
+        }
+    }
+    if (i8_here) {
+        static const int nsg = [] { const char * e = getenv("APPLLAMA_T32I8_NSG"); return e ? atoi(e) : 4; }();
+        const int NRI = N <= 16 ? 1 : N <= 32 ? 2 : 4;
+        int32_t R = 16*NRI;
+        ggml_metal_buffer_id bid_q = ggml_metal_get_buffer_id(op);
+        bid_q.offs += ggml_nbytes(op);              // aq [R][K] int8, then as [R][K/32] float (in the half scratch)
+        ggml_metal_buffer_id bid_s = bid_q; bid_s.offs += (size_t) R*a.K;
+        auto pq = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act_q32");
+        if (!pq.pipeline) pq = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act_q32", "kernel_appl_act_q32", nullptr);
+        snprintf(name, sizeof(name), "kernel_appl_t32i8_iq2_xxs_%d_r%d", NRI == 1 ? nsg : 4, NRI);
+        auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
+        if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+        ggml_metal_encoder_set_pipeline(enc, pq);
+        ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_q, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_s, 3);
+        ggml_metal_encoder_set_bytes   (enc, &R, sizeof(R), 4);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (R*(a.K/32) + 255)/256, 1, 1, 256, 1, 1);
+        ggml_metal_encoder_memory_barrier(enc);
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_q, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_s, 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, std::max((size_t) (NRI == 1 ? nsg : 4)*(32*32 + 32*4), (size_t) (NRI == 1 ? nsg : 4)*R*32*sizeof(float)) + 256*8 + 128, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, (NRI == 1 ? nsg : 4)*32, 1, 1);
+        return 1;
+    }
     const int NR = N <= 16 ? 1 : N <= 32 ? 2 : 4;
     ggml_metal_kargs_mul_mm am = {};
     am.ne00 = a.K; am.nb11 = op->src[1]->nb[1]; am.ne0 = a.M; am.ne1 = N;
