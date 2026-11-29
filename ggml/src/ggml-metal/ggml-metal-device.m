@@ -786,6 +786,22 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
         id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
 
+        // appllama: APPLLAMA_DUMP_PIPELINES=<dir> writes each pipeline this process compiles to <dir>/<name>.bin (a
+        // binary archive with the GPU machine code, function constants applied), for the machine-code inventory
+        if (obj && getenv("APPLLAMA_DUMP_PIPELINES")) {
+            MTLComputePipelineDescriptor * pd = [[MTLComputePipelineDescriptor alloc] init];
+            pd.computeFunction = mtl_function;
+            NSError * aerr = nil;
+            id<MTLBinaryArchive> ar = [device newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor alloc] init] error:&aerr];
+            if (ar && [ar addComputePipelineFunctionsWithDescriptor:pd error:&aerr]) {
+                NSString * safe = [[NSString stringWithUTF8String:name] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+                NSString * path = [NSString stringWithFormat:@"%s/%@.bin", getenv("APPLLAMA_DUMP_PIPELINES"), safe];
+                [ar serializeToURL:[NSURL fileURLWithPath:path] error:&aerr];
+            }
+            if (aerr) GGML_LOG_WARN("appllama: pipeline dump of %s failed: %s\n", name, [[aerr description] UTF8String]);
+            [pd release];
+        }
+
         [mtl_function release];
 
         if (!obj) {
