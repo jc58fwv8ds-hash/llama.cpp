@@ -3106,7 +3106,10 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     am.ne00 = a.K; am.nb11 = op->src[1]->nb[1]; am.ne0 = a.M; am.ne1 = N;
     auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");
     if (!pc.pipeline) pc = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act16", "kernel_appl_act16", nullptr);
-    snprintf(name, sizeof(name), "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
+    // APPLLAMA_T32MX (default on): the accumulator in registers (the cooperative tensor carried across the K loop was
+    // spilled: 16 stack stores per step at 16 rows, seen in the machine code)
+    static const bool mx = [] { const char * e = getenv("APPLLAMA_T32MX"); return !e || strcmp(e, "0") != 0; }();
+    snprintf(name, sizeof(name), mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
