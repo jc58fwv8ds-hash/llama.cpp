@@ -2844,9 +2844,12 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     // iq2_xxs (the most common type of Saluki's weights) with its tables in threadgroup memory
     const bool tab = op->src[0]->type == GGML_TYPE_IQ2_XXS;
     char name[128];
-    if (tab) snprintf(name, sizeof(name), "kernel_appl_sg16t_iq2_xxs_%d", nsg);
+    // iq2_xxs: 64-input steps, lanes reading 2 consecutive chunks of 16 rows (16 tokens: 552 -> 451 us); APPLLAMA_MM16_WIDE=0 off
+    static const bool wide = [] { const char * e = getenv("APPLLAMA_MM16_WIDE"); return !e || strcmp(e, "0") != 0; }();
+    if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_%d_64", nsg);
+    else if (tab) snprintf(name, sizeof(name), "kernel_appl_sg16t_iq2_xxs_%d", nsg);
     else     snprintf(name, sizeof(name), "kernel_appl_sg16_%s_%d", ggml_type_name(op->src[0]->type), nsg);
-    const size_t smem = std::max((size_t) nsg*2*32*32*sizeof(uint16_t), (size_t) nsg*16*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
+    const size_t smem = std::max((size_t) nsg*32*64*sizeof(uint16_t), (size_t) nsg*16*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     auto pc = ggml_metal_library_get_pipeline(ctx->lib, "kernel_appl_act16");

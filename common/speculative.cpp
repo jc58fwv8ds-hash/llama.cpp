@@ -981,6 +981,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+
+// appllama: drafter timing (APPLLAMA_SPEC_TIMING=1): milliseconds per kind of drafter call, printed every 50 drafts
+namespace appl_spec_timing {
+static bool on() { static const bool v = getenv("APPLLAMA_SPEC_TIMING") != nullptr; return v; }
+static double ms[3]; static int64_t n[3];
+static void add(int k, int64_t t0) {
+    ms[k] += (ggml_time_us() - t0) / 1000.0; n[k]++;
+    if (k == 1 && n[1] % 50 == 0) {
+        LOG_INF("appllama spec timing: inject %.2f ms x %lld, draft %.2f ms x %lld, walk %.2f ms\n",
+                n[0] ? ms[0] / n[0] : 0.0, (long long) n[0], ms[1] / n[1], (long long) n[1], n[2] ? ms[2] / n[2] : 0.0);
+    }
+}
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1263,7 +1277,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
+                    const int64_t appl_t0 = ggml_time_us();
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (appl_spec_timing::on()) { llama_synchronize(ctx_dft); appl_spec_timing::add(0, appl_t0); }
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                                 __func__, rc, (int) n_chunk, (int) offset);
@@ -1293,7 +1309,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                const int64_t appl_t0 = ggml_time_us();
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (appl_spec_timing::on()) { llama_synchronize(ctx_dft); appl_spec_timing::add(0, appl_t0); }
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1363,7 +1381,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t appl_t0 = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const float * appl_sync = (is_dflash2 || is_lilicorr) ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+        (void) appl_sync;
+        if (appl_spec_timing::on()) appl_spec_timing::add(1, appl_t0);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
