@@ -1424,6 +1424,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::vector<float>   probs;
                 std::vector<int32_t> sorted_idx;
 
+                // appllama: APPLLAMA_SPEC_LATTICE=FILE appends each draft's lattice (position, then per block row the
+                // top-k token ids and the top_k x top_k transition scores) for offline tree estimates
+                static FILE * appl_lat = [] { const char * e = getenv("APPLLAMA_SPEC_LATTICE"); return e ? fopen(e, "ab") : (FILE *) nullptr; }();
+                if (appl_lat && is_dflash2) {
+                    const int32_t tk = selector_top_k, nb = n_block_tokens, p0 = (int32_t) dp.pos0, last = dp.id_last;
+                    fwrite(&p0, 4, 1, appl_lat); fwrite(&last, 4, 1, appl_lat); fwrite(&nb, 4, 1, appl_lat); fwrite(&tk, 4, 1, appl_lat);
+                    for (int32_t i = 1; i < nb; ++i) {
+                        const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                        fwrite(row, 4, (size_t) tk + (size_t) tk * tk, appl_lat);
+                    }
+                    fflush(appl_lat);
+                }
+
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
