@@ -87,8 +87,10 @@ struct ane_ffn {
     id client = nil;
     std::vector<layer_w> layers;
     surf x, y;                       // [1024][n_embd] fp16, shared by every layer
+    surf x2, y2;                     // a second set: the two halves of a batch in flight (APPLLAMA_HALVES)
     std::vector<program> progs;      // one per row bucket
     std::vector<std::vector<id>> requests;   // [bucket][layer]
+    std::vector<std::vector<id>> requests2;  // the same on x2 / y2
     dispatch_queue_t queue = nullptr;
     dispatch_semaphore_t done = nullptr;
     std::atomic<bool> ok{true};
@@ -100,7 +102,7 @@ struct ane_ffn {
     // kernels, and per layer a start event the GPU signals once x is written (a listener then runs the Neural Engine)
     // and a done event the GPU waits on before it reads y
     id<MTLDevice> dev = nil;
-    id<MTLBuffer> xb = nil, yb = nil;
+    id<MTLBuffer> xb = nil, yb = nil, xb2 = nil, yb2 = nil;
     id<MTLComputePipelineState> p_in = nil, p_out = nil;
     std::vector<id<MTLSharedEvent>> ev_start, ev_done;
     std::vector<uint64_t> n_start, n_join;
@@ -179,6 +181,8 @@ ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer) {
         a->layers.resize(n_layer);
         a->x = make_surf(1024, n_embd, false);
         a->y = make_surf(1024, n_embd, false);
+        a->x2 = make_surf(1024, n_embd, false);
+        a->y2 = make_surf(1024, n_embd, false);
         a->queue = dispatch_queue_create("appllama.ane", DISPATCH_QUEUE_SERIAL);
         a->done = dispatch_semaphore_create(0);
         return a;
@@ -235,10 +239,13 @@ bool ane_ffn_ready(const ane_ffn * a) {
             program pr;
             if (!build_program(m, pr, rows)) { m->ok = false; return false; }
             m->progs.push_back(pr);
+            for (int slot = 0; slot < 2; slot++) {
+            const surf & sx = slot ? m->x2 : m->x;
+            const surf & sy = slot ? m->y2 : m->y;
             std::vector<id> reqs;
             for (auto & w : m->layers) {
                 if (!w.set) { reqs.push_back(nil); continue; }
-                const struct { const char * n; IOSurfaceRef s; } ins[] = { {"x", m->x.s}, {"wg", w.wg.s}, {"wu", w.wu.s}, {"wd", w.wd.s},
+                const struct { const char * n; IOSurfaceRef s; } ins[] = { {"x", sx.s}, {"wg", w.wg.s}, {"wu", w.wu.s}, {"wd", w.wd.s},
                                                                            {"sg", w.sg.s}, {"su", w.su.s}, {"sd", w.sd.s} };
                 NSMutableArray * inputs = [NSMutableArray array]; NSMutableArray * indices = [NSMutableArray array];
                 for (NSNumber * sym in pr.in_idx) {
@@ -248,12 +255,13 @@ bool ane_ffn_ready(const ane_ffn * a) {
                     }
                 }
                 id req = [(id<ALAneRequest>) m->Request requestWithInputs:inputs inputIndices:indices
-                            outputs:@[[(id<ALAneSurface>) m->SurfObj objectWithIOSurface:m->y.s]] outputIndices:pr.out_idx
+                            outputs:@[[(id<ALAneSurface>) m->SurfObj objectWithIOSurface:sy.s]] outputIndices:pr.out_idx
                             weightsBuffer:nil perfStats:nil procedureIndex:@0 sharedEvents:nil transactionHandle:nil];
                 if (!req) { m->ok = false; return false; }
                 reqs.push_back(req);
             }
-            m->requests.push_back(reqs);
+            (slot ? m->requests2 : m->requests).push_back(reqs);
+            }
         }
     }
     return m->ok;
@@ -338,6 +346,10 @@ static bool metal_objects(ane_ffn * a, id<MTLDevice> dev) {
                                       options:MTLResourceStorageModeShared deallocator:nil];
         a->yb = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(a->y.s) length:IOSurfaceGetAllocSize(a->y.s)
                                       options:MTLResourceStorageModeShared deallocator:nil];
+        a->xb2 = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(a->x2.s) length:IOSurfaceGetAllocSize(a->x2.s)
+                                       options:MTLResourceStorageModeShared deallocator:nil];
+        a->yb2 = [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(a->y2.s) length:IOSurfaceGetAllocSize(a->y2.s)
+                                       options:MTLResourceStorageModeShared deallocator:nil];
         NSError * err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kConvSrc options:nil error:&err];
         if (!a->xb || !a->yb || !lib) { fprintf(stderr, "appllama ANE: GPU path unavailable (%s)\n", err ? err.description.UTF8String : "buffers"); a->ok = false; return false; }
@@ -353,6 +365,11 @@ static bool metal_objects(ane_ffn * a, id<MTLDevice> dev) {
 
 bool ane_ffn_metal_init(ane_ffn * a) {
     if (!a) return false;
+    if (getenv("APPLLAMA_ANE_DEBUG")) {
+        static ane_ffn * self = a;
+        atexit([] { fprintf(stderr, "appllama ANE (GPU-driven): %lld evals, ANE %.0f ms (%.2f ms each)\n",
+                            (long long) self->evals, self->ms, self->evals ? self->ms / self->evals : 0.0); });
+    }
     if (getenv("APPLLAMA_ANE_GPU") && atoi(getenv("APPLLAMA_ANE_GPU")) == 0) return false;
     a->metal = true;
     fprintf(stderr, "appllama ANE: GPU-driven start/join (shared events, no CPU sync)\n");
@@ -371,16 +388,18 @@ static void encode_conv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     [enc dispatchThreads:MTLSizeMake(cols / 4, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
 }
 
-void ane_ffn_metal_start(ane_ffn * a, int il, void * enc_obj_holder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
+void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
                          void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
     const int b = bucket_of(rows);
     GGML_UNUSED_APPL(b);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
     GGML_ASSERT_APPL(metal_objects(a, enc.device));
-    encode_conv(enc, a->p_in, (__bridge id<MTLBuffer>) src_buf, src_offs, a->xb, 0, a->n_embd, rows, (uint32_t) src_row_bytes, a->x.stride);
+    encode_conv(enc, a->p_in, (__bridge id<MTLBuffer>) src_buf, src_offs, slot ? a->xb2 : a->xb, 0, a->n_embd, rows, (uint32_t) src_row_bytes, a->x.stride);
     const uint64_t v = ++a->n_start[il];
     id<MTLSharedEvent> es = a->ev_start[il], ed = a->ev_done[il];
-    id model = a->progs[bucket_of(rows)].model; id req = a->requests[bucket_of(rows)][il]; id client = a->client;
+    // APPLLAMA_ANE_SAMELAYER=N (timing diagnosis only, wrong output): every layer evaluates layer N's weights
+    static const int same = getenv("APPLLAMA_ANE_SAMELAYER") ? atoi(getenv("APPLLAMA_ANE_SAMELAYER")) : -1;
+    id model = a->progs[bucket_of(rows)].model; id req = (slot ? a->requests2 : a->requests)[bucket_of(rows)][same >= 0 ? same : il]; id client = a->client;
     static const bool trace = getenv("APPLLAMA_ANE_TRACE") != nullptr;
     if (trace) fprintf(stderr, "ane start encode il=%d v=%llu rows=%d\n", il, (unsigned long long) v, rows);
     [es notifyListener:a->listener atValue:v block:^(id<MTLSharedEvent> e, uint64_t value) {
@@ -397,13 +416,13 @@ void ane_ffn_metal_start(ane_ffn * a, int il, void * enc_obj_holder, void * src_
     event(enc_obj_holder, (__bridge void *) es, v, false);
 }
 
-void ane_ffn_metal_join(ane_ffn * a, int il, void * enc_obj_holder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
+void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * enc_obj_holder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
     const uint64_t v = ++a->n_join[il];
     if (getenv("APPLLAMA_ANE_TRACE")) fprintf(stderr, "ane join encode il=%d v=%llu\n", il, (unsigned long long) v);
     event(enc_obj_holder, (__bridge void *) a->ev_done[il], v, true);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
-    encode_conv(enc, a->p_out, a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
+    encode_conv(enc, a->p_out, slot ? a->yb2 : a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
 }
 
 bool ane_ffn_has_layer(const ane_ffn * a, int il) { return a && il < (int) a->layers.size() && a->layers[il].set; }

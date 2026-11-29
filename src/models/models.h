@@ -67,6 +67,9 @@ struct llm_build_delta_net_base : public llm_graph_context {
                         int   il);
 
     // choose one of two implementations above based on the number of tokens
+    ggml_tensor * appl_tape_fold(llm_graph_input_rs * inp, ggml_tensor * ssm_states_all, ggml_tensor * s,
+            int64_t S_v, int64_t H_v, int64_t S_k, int64_t H_k, int il);
+
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net(
                 ggml_tensor * q,
                 ggml_tensor * k,

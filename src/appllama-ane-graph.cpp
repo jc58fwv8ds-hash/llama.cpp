@@ -92,18 +92,18 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
     if (ane_ffn_metal_init(a)) ggml_metal_appl_set_custom_hook(metal_hook);
 #endif
     m.a = a;
-    m.uds.resize(n_layer);
-    for (int il = 0; il < n_layer; il++) m.uds[il] = { a, il };
+    m.uds.resize(2*n_layer);
+    for (int il = 0; il < n_layer; il++) { m.uds[il] = { a, il, 0 }; m.uds[n_layer + il] = { a, il, 1 }; }
     m.have.resize(n_layer);
     for (int il = 0; il < n_layer; il++) m.have[il] = ane_ffn_has_layer(a, il);
     return a;
 }
 
-layer_ud * ane_layer_ud(const void * model_key, int il) {
+layer_ud * ane_layer_ud(const void * model_key, int il, int slot) {
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_models.find(model_key);
     if (it == g_models.end() || !it->second.a || il >= (int) it->second.have.size() || !it->second.have[il]) return nullptr;
-    return &it->second.uds[il];
+    return &it->second.uds[(size_t) slot * it->second.have.size() + il];
 }
 
 static void start_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -141,9 +141,9 @@ static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc
     if (!enc) return true;
     if (p.fun == start_cb) {
         const ggml_tensor * x = node->src[0];
-        ane_ffn_metal_start(u->a, u->il, enc, src_buf, src_offs, (int) x->ne[1], (int64_t) x->nb[1], ev_tramp, obj_tramp);
+        ane_ffn_metal_start(u->a, u->il, u->slot, enc, src_buf, src_offs, (int) x->ne[1], (int64_t) x->nb[1], ev_tramp, obj_tramp);
     } else {
-        ane_ffn_metal_join(u->a, u->il, enc, dst_buf, dst_offs, (int) node->ne[1], (int64_t) node->nb[1], ev_tramp, obj_tramp);
+        ane_ffn_metal_join(u->a, u->il, u->slot, enc, dst_buf, dst_offs, (int) node->ne[1], (int64_t) node->nb[1], ev_tramp, obj_tramp);
     }
     return true;
 }

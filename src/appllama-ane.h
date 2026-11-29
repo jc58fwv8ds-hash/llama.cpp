@@ -28,9 +28,9 @@ bool ane_ffn_join(ane_ffn * a, int il, float * y, int rows, int64_t y_row_stride
 // sync in the graph. `event` / `obj` are ggml_metal_appl_encoder_event / ggml_metal_appl_encoder_obj.
 bool ane_ffn_metal_init(ane_ffn * a);
 bool ane_ffn_metal_ready(const ane_ffn * a);
-void ane_ffn_metal_start(ane_ffn * a, int il, void * encoder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
+void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * encoder, void * src_buf, size_t src_offs, int rows, int64_t src_row_bytes,
                          void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *));
-void ane_ffn_metal_join(ane_ffn * a, int il, void * encoder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
+void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * encoder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *));
 
 // diagnostics: evaluations, their total milliseconds, and failures
