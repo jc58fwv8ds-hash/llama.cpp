@@ -281,7 +281,7 @@ bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up
             const uint64_t * w64 = (const uint64_t *) b.f.data();
             for (size_t i = 0; i < b.f.size() / 8; i++) { hsh ^= w64[i]; hsh *= 0x100000001b3ull; hsh ^= hsh >> 29; }
         }
-        NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/appllama/ane"];
+        NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/rem5/ane"];
         NSString * dir = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"%d-%d-%016llx", H, C, (unsigned long long) hsh]];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString * path = [dir stringByAppendingPathComponent:@"weights.bin"];
@@ -378,7 +378,7 @@ static bool ready_const(ane_ffn * m) {
             program dummy; dummy.rows = rows; m->progs.push_back(dummy);
         }
         {
-            NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/appllama/ane"];
+            NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/rem5/ane"];
             std::set<std::string> keep(m->cache_dirs.begin(), m->cache_dirs.end());
             for (NSString * e in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil]) {
                 if (!keep.count(e.UTF8String)) [[NSFileManager defaultManager] removeItemAtPath:[root stringByAppendingPathComponent:e] error:nil];
