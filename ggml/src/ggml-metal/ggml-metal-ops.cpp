@@ -119,6 +119,14 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    // rem5: the int8 activations of the last int8 product (REM5_I8_REUSE): an adjacent product of the same input reads them
+    const ggml_tensor *  i8_src1 = nullptr;
+    int                  i8_idx  = -2;
+    int64_t              i8_K    = 0;
+    int                  i8_nseg = 0;
+    ggml_metal_buffer_id i8_bq   = {};
+    ggml_metal_buffer_id i8_sb   = {};
+
 private:
     ggml_cgraph * gf;
 
@@ -3442,7 +3450,18 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, M, nseg, 1, 256, 1, 1);
             }
             }
-            // the activations as int8
+            // the activations as int8, or those the previous node made from the same input (gate / up, q / k / v ...):
+            // that node is the one right before this, so its scratch (after its dst) is still allocated
+            static const bool reuse_on = [] { const char * e = rem5_getenv("REM5_I8_REUSE"); return e && strcmp(e, "0") != 0; }();   // off: no gain (11/30, pp1024 within noise)
+            const bool reuse = reuse_on && ctx->i8_src1 == op->src[1] && ctx->i8_idx == idx - 1 && ctx->i8_K == K && ctx->i8_nseg == nseg &&
+                               op->src[0] != ctx->node(idx - 1) && op->src[1] != ctx->node(idx - 1);
+            if (reuse) {
+                bid_bq = ctx->i8_bq; bid_sb = ctx->i8_sb;
+                static const bool log = rem5_getenv("REM5_FUSE_LOG") != nullptr;
+                if (log) fprintf(stderr, "rem5 i8 reuse: %s\n", op->name);
+            }
+            ctx->i8_src1 = op->src[1]; ctx->i8_idx = idx; ctx->i8_K = K; ctx->i8_nseg = nseg; ctx->i8_bq = bid_bq; ctx->i8_sb = bid_sb;
+            if (!reuse) {
             ggml_metal_encoder_set_pipeline(enc, p_qa);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
@@ -3451,6 +3470,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 4);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(float) + 16, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, Npad, nseg, 1, 256, 1, 1);
+            }
             ggml_metal_encoder_memory_barrier(enc);
             ggml_metal_encoder_set_pipeline(enc, p_mm);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
