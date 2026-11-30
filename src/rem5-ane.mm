@@ -688,4 +688,199 @@ void ane_ffn_stats(const ane_ffn * a, int64_t * evals, double * ms, int64_t * fa
     if (evals) *evals = a ? a->evals : 0; if (ms) *ms = a ? a->ms : 0; if (failures) *failures = a ? a->failures : 0;
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------- attention
+
+struct ane_attn {
+    ane_ffn * a = nullptr;            // its client, classes, queue and listener (evaluations stay in one serial queue)
+    int D = 256, HQ = 6, Rb = 1024, Tmax = 0, n_layer = 0;
+    surf q, k, v, o;
+    std::vector<surf> m;              // per bucket: the mask [Rb][T]
+    std::vector<id> models, reqs;     // per bucket (T = 1024 * (b + 1))
+    id<MTLDevice> dev = nil;
+    id<MTLBuffer> qb = nil, kb = nil, vb = nil, ob = nil;
+    std::vector<id<MTLBuffer>> mb;
+    id<MTLComputePipelineState> p_q = nil, p_kv = nil, p_m = nil, p_o = nil;
+    std::vector<id<MTLSharedEvent>> ev_start, ev_done;
+    std::vector<uint64_t> n_start, n_join;
+    std::atomic<bool> ok{true};
+    int64_t evals = 0; double ms = 0;
+};
+
+static id build_attn_program(ane_attn * t, int T, NSArray ** syms, NSDictionary ** proc) {
+    const uint32_t D = t->D, R = t->Rb, HQ = t->HQ;
+    auto S = [](uint64_t x) { return std::to_string(x); };
+    auto t3 = [&](uint32_t a, uint32_t b, uint32_t c) { return "tensor<fp16, [" + S(a) + ", " + S(b) + ", " + S(c) + "]>"; };
+    std::string B;
+    auto line = [&](const std::string & x) { B += "        " + x + ";\n"; };
+    const surf & ms = t->m[T / 1024 - 1];
+    line("tensor<fp16, " + dims(HQ * R, D) + "> qt = tensor_buffer_to_tensor<ios17>(input = q)");
+    line("tensor<fp16, " + dims(T, D) + "> kt = tensor_buffer_to_tensor<ios17>(input = k)");
+    line("tensor<fp16, " + dims(T, D) + "> vt = tensor_buffer_to_tensor<ios17>(input = v)");
+    line("tensor<fp16, " + dims(R, T) + "> mt = tensor_buffer_to_tensor<ios17>(input = mk)");
+    line(t3(1, HQ * R, D) + " q3 = reshape(x = qt, shape = tensor<int32, [3]>([1, " + S(HQ * R) + ", " + S(D) + "]))");
+    line(t3(1, HQ * R, D) + " qs = mul(x = q3, y = " + f16c(1.0 / std::sqrt((double) D)) + ")");
+    line(t3(1, T, D) + " k3 = reshape(x = kt, shape = tensor<int32, [3]>([1, " + S(T) + ", " + S(D) + "]))");
+    line(t3(1, T, D) + " v3 = reshape(x = vt, shape = tensor<int32, [3]>([1, " + S(T) + ", " + S(D) + "]))");
+    line(t3(1, HQ * R, T) + " s = matmul(transpose_x = bool(false), transpose_y = bool(true), x = qs, y = k3)");
+    line("tensor<fp16, [1, " + S(HQ) + ", " + S(R) + ", " + S(T) + "]> s4 = reshape(x = s, shape = tensor<int32, [4]>([1, " + S(HQ) + ", " + S(R) + ", " + S(T) + "]))");
+    line("tensor<fp16, [1, 1, " + S(R) + ", " + S(T) + "]> m4 = reshape(x = mt, shape = tensor<int32, [4]>([1, 1, " + S(R) + ", " + S(T) + "]))");
+    line("tensor<fp16, [1, " + S(HQ) + ", " + S(R) + ", " + S(T) + "]> sm4 = add(x = s4, y = m4)");
+    line(t3(1, HQ * R, T) + " sm = reshape(x = sm4, shape = tensor<int32, [3]>([1, " + S(HQ * R) + ", " + S(T) + "]))");
+    line(t3(1, HQ * R, T) + " p = softmax(x = sm, axis = int32(-1))");
+    line(t3(1, HQ * R, D) + " oo = matmul(transpose_x = bool(false), transpose_y = bool(false), x = p, y = v3)");
+    line("tensor<fp16, " + dims(HQ * R, D) + "> o4 = reshape(x = oo, shape = tensor<int32, [4]>([1, 1, " + S(HQ * R) + ", " + S(D) + "]))");
+    line(btype(t->o, HQ * R) + " out = tensor_to_tensor_buffer<ios17>(input = o4, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + strides_of(t->o, HQ * R) + "))");
+    const std::string params = btype(t->k, T) + " k, " + btype(ms, R) + " mk, " + btype(t->q, HQ * R) + " q, " + btype(t->v, T) + " v";
+    const std::string mil = "program(1.3)\n{\n    func main<ios18>(" + params + ") {\n" + B + "    } -> (out);\n}\n";
+    NSString * dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"rem5-ane-attn-%d-%d-%zx", R, T, std::hash<std::string>{}(mil)]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSData dataWithBytes:mil.data() length:mil.size()] writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+    { std::vector<uint8_t> hdr(64, 0); uint32_t ver = 2; memcpy(&hdr[4], &ver, 4);
+      [[NSData dataWithBytes:hdr.data() length:hdr.size()] writeToFile:[dir stringByAppendingPathComponent:@"weights.bin"] atomically:YES]; }
+    NSString * key = [NSString stringWithFormat:@"rem5-attn-%zx", std::hash<std::string>{}(mil)];
+    id model = [(id<ALAneModel>) NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:key];
+    NSError * err = nil;
+    if (!model || ![t->a->client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"} qos:kQos error:&err] ||
+        ![t->a->client loadModel:model options:@{} qos:kQos error:&err]) {
+        fprintf(stderr, "rem5 ANE attn: program (T %d) failed: %s\n", T, err ? err.description.UTF8String : "no model");
+        return nil;
+    }
+    NSDictionary * desc = [model modelAttributes][@"ANEFModelDescription"];
+    *syms = desc[@"kANEFModelInputSymbolsArrayKey"];
+    *proc = [desc[@"ANEFModelProcedures"] firstObject];
+    return model;
+}
+
+ane_attn * ane_attn_create(ane_ffn * a, int n_layer, int D, int HQ) {
+    if (!a || !a->ok) return nullptr;
+    @autoreleasepool {
+        auto * t = new ane_attn();
+        t->a = a; t->D = D; t->HQ = HQ; t->n_layer = n_layer;
+        t->Tmax = rem5_getenv("REM5_ANE_ATTN_TMAX") ? atoi(rem5_getenv("REM5_ANE_ATTN_TMAX")) : 8192;
+        t->Tmax = t->Tmax / 1024 * 1024;
+        t->q = make_surf(HQ * t->Rb, D, false); t->o = make_surf(HQ * t->Rb, D, false);
+        t->k = make_surf(t->Tmax, D, false);    t->v = make_surf(t->Tmax, D, false);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int T = 1024; T <= t->Tmax; T += 1024) {
+            t->m.push_back(make_surf(t->Rb, T, false));
+            NSArray * syms = nil; NSDictionary * proc = nil;
+            id model = build_attn_program(t, T, &syms, &proc);
+            if (!model) { delete t; return nullptr; }
+            NSMutableArray * ins = [NSMutableArray array];
+            for (NSString * sy in syms) {
+                IOSurfaceRef r = [sy isEqualToString:@"q"] ? t->q.s : [sy isEqualToString:@"k"] ? t->k.s : [sy isEqualToString:@"v"] ? t->v.s : t->m.back().s;
+                [ins addObject:[(id<ALAneSurface>) a->SurfObj objectWithIOSurface:r]];
+            }
+            id req = [(id<ALAneRequest>) a->Request requestWithInputs:ins inputIndices:proc[@"ANEFModelInputSymbolIndexArray"]
+                        outputs:@[[(id<ALAneSurface>) a->SurfObj objectWithIOSurface:t->o.s]] outputIndices:proc[@"ANEFModelOutputSymbolIndexArray"]
+                        weightsBuffer:nil perfStats:nil procedureIndex:@0 sharedEvents:nil transactionHandle:nil];
+            t->models.push_back(model); t->reqs.push_back(req);
+        }
+        fprintf(stderr, "rem5 ANE attn: %zu programs (%d rows, KV up to %d) ready in %.1f s\n", t->models.size(), t->Rb, t->Tmax,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (rem5_getenv("REM5_ANE_DEBUG")) {
+            static ane_attn * self = t;
+            atexit([] { fprintf(stderr, "rem5 ANE attn: %lld evals, %.0f ms (%.2f ms each)\n", (long long) self->evals, self->ms, self->evals ? self->ms / self->evals : 0.0); });
+        }
+        return t;
+    }
+}
+
+int  ane_attn_max_kv(const ane_attn * t)   { return t && t->ok ? t->Tmax : 0; }
+int  ane_attn_max_rows(const ane_attn * t) { return t ? t->Rb : 0; }
+bool ane_attn_metal_ready(const ane_attn * t) { return t && t->ok && t->a && t->a->metal; }
+
+static NSString * const kAttnSrc = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct qp { uint R; uint Rb; uint nb1; uint nb2; uint ds; };\n"
+    "kernel void aq(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant qp & p [[buffer(2)]], uint3 g [[thread_position_in_grid]]) {\n"
+    "  if (g.y >= p.R || g.x >= 64) return;\n"
+    "  ((device half4 *)(d + (g.z*p.Rb + g.y)*p.ds))[g.x] = half4(((device const float4 *)(s + g.z*p.nb1 + g.y*p.nb2))[g.x]); }\n"
+    "struct kp { uint n; uint ss; uint ds; };\n"
+    "kernel void akv(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant kp & p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "  if (g.y >= p.n || g.x >= 64) return;\n"
+    "  ((device half4 *)(d + g.y*p.ds))[g.x] = ((device const half4 *)(s + g.y*p.ss))[g.x]; }\n"
+    "struct mp { uint R; uint nkv; uint T; uint ss; uint ds; };\n"
+    "kernel void am(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant mp & p [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "  if (g.x >= p.T) return;\n"
+    "  half x = 0.0h;\n"
+    "  if (g.y < p.R) x = g.x < p.nkv ? max(((device const half *)(s + g.y*p.ss))[g.x], -30000.0h) : -30000.0h;\n"
+    "  ((device half *)(d + g.y*p.ds))[g.x] = x; }\n"
+    "struct op { uint R; uint Rb; uint ss; uint HQ; };\n"
+    "kernel void ao(device const char * s [[buffer(0)]], device char * d [[buffer(1)]], constant op & p [[buffer(2)]], uint3 g [[thread_position_in_grid]]) {\n"
+    "  if (g.y >= p.R || g.x >= 64) return;\n"
+    "  ((device float4 *)(d + ((g.y*p.HQ + g.z)*256)*4))[g.x] = float4(((device const half4 *)(s + (g.z*p.Rb + g.y)*p.ss))[g.x]); }\n";
+
+static bool attn_metal_objects(ane_attn * t, id<MTLDevice> dev) {
+    if (t->dev) return t->dev == dev;
+    @autoreleasepool {
+        t->dev = dev;
+        auto wrap = [&](const surf & x) { return [dev newBufferWithBytesNoCopy:IOSurfaceGetBaseAddress(x.s) length:IOSurfaceGetAllocSize(x.s) options:MTLResourceStorageModeShared deallocator:nil]; };
+        t->qb = wrap(t->q); t->kb = wrap(t->k); t->vb = wrap(t->v); t->ob = wrap(t->o);
+        for (const auto & x : t->m) t->mb.push_back(wrap(x));
+        NSError * err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kAttnSrc options:nil error:&err];
+        if (!lib) { fprintf(stderr, "rem5 ANE attn: kernels failed (%s)\n", err ? err.description.UTF8String : "?"); t->ok = false; return false; }
+        t->p_q  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"aq"]  error:&err];
+        t->p_kv = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"akv"] error:&err];
+        t->p_m  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"am"]  error:&err];
+        t->p_o  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ao"]  error:&err];
+        for (int i = 0; i < t->n_layer; i++) { t->ev_start.push_back([dev newSharedEvent]); t->ev_done.push_back([dev newSharedEvent]); }
+        t->n_start.assign(t->n_layer, 0); t->n_join.assign(t->n_layer, 0);
+        if (!t->a->listener) {   // the FFN's Metal objects may not exist yet
+            if (!metal_objects(t->a, dev)) { t->ok = false; return false; }
+        }
+    }
+    return t->p_q && t->p_kv && t->p_m && t->p_o;
+}
+
+void ane_attn_metal_start(ane_attn * t, int il, void * enc_obj_holder, const ane_attn_io & io,
+                          void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
+    GGML_ASSERT_APPL(attn_metal_objects(t, enc.device));
+    GGML_ASSERT_APPL(io.n_tok <= t->Rb && io.n_kv <= t->Tmax);
+    const int b = (io.n_kv + 1023) / 1024 - 1, T = (b + 1) * 1024;
+    struct { uint32_t R, Rb, nb1, nb2, ds; } pq = { (uint32_t) io.n_tok, (uint32_t) t->Rb, (uint32_t) io.q_nb1, (uint32_t) io.q_nb2, t->q.stride };
+    [enc setComputePipelineState:t->p_q];
+    [enc setBuffer:(__bridge id<MTLBuffer>) io.q offset:io.qo atIndex:0]; [enc setBuffer:t->qb offset:0 atIndex:1]; [enc setBytes:&pq length:sizeof(pq) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(64, io.n_tok, t->HQ) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    struct { uint32_t n, ss, ds; } pk = { (uint32_t) io.n_kv, (uint32_t) io.k_nb, t->k.stride }, pv = { (uint32_t) io.n_kv, (uint32_t) io.v_nb, t->v.stride };
+    [enc setComputePipelineState:t->p_kv];
+    [enc setBuffer:(__bridge id<MTLBuffer>) io.k offset:io.ko atIndex:0]; [enc setBuffer:t->kb offset:0 atIndex:1]; [enc setBytes:&pk length:sizeof(pk) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(64, io.n_kv, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    [enc setBuffer:(__bridge id<MTLBuffer>) io.v offset:io.vo atIndex:0]; [enc setBuffer:t->vb offset:0 atIndex:1]; [enc setBytes:&pv length:sizeof(pv) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(64, io.n_kv, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    struct { uint32_t R, nkv, T, ss, ds; } pm = { (uint32_t) io.n_tok, (uint32_t) io.n_kv, (uint32_t) T, (uint32_t) io.m_nb1, t->m[b].stride };
+    [enc setComputePipelineState:t->p_m];
+    [enc setBuffer:(__bridge id<MTLBuffer>) io.m offset:io.mo atIndex:0]; [enc setBuffer:t->mb[b] offset:0 atIndex:1]; [enc setBytes:&pm length:sizeof(pm) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(T, t->Rb, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    const uint64_t v = ++t->n_start[il];
+    id<MTLSharedEvent> es = t->ev_start[il], ed = t->ev_done[il];
+    id model = t->models[b], req = t->reqs[b], client = t->a->client;
+    ane_attn * tt = t;
+    [es notifyListener:t->a->listener atValue:v block:^(id<MTLSharedEvent> e, uint64_t value) {
+        (void) e; (void) value;
+        auto t0 = std::chrono::steady_clock::now();
+        NSError * err = nil;
+        static const bool skip = rem5_getenv("REM5_ANE_ATTN_SKIP") != nullptr;   // timing diagnosis only (wrong output)
+        const BOOL ok = skip ? YES : [client evaluateWithModel:model options:@{} request:req qos:kQos error:&err];
+        tt->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        tt->evals++;
+        if (!ok) { tt->ok = false; fprintf(stderr, "rem5 ANE attn: evaluate failed: %s\n", err.description.UTF8String); }
+        ed.signaledValue = v;
+    }];
+    event(enc_obj_holder, (__bridge void *) es, v, false);
+}
+
+void ane_attn_metal_join(ane_attn * t, int il, void * enc_obj_holder, void * dst_buf, size_t dst_offs, int n_tok,
+                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
+    const uint64_t v = ++t->n_join[il];
+    event(enc_obj_holder, (__bridge void *) t->ev_done[il], v, true);
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
+    struct { uint32_t R, Rb, ss, HQ; } po = { (uint32_t) n_tok, (uint32_t) t->Rb, t->o.stride, (uint32_t) t->HQ };
+    [enc setComputePipelineState:t->p_o];
+    [enc setBuffer:t->ob offset:0 atIndex:0]; [enc setBuffer:(__bridge id<MTLBuffer>) dst_buf offset:dst_offs atIndex:1]; [enc setBytes:&po length:sizeof(po) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(64, n_tok, t->HQ) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+}
+
 } // namespace appllama

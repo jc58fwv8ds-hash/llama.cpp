@@ -376,9 +376,52 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
+    cur = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+    // rem5 (11/30, REM5_ANE_ATTN=1): the first KV group's query heads on the Neural Engine, the other groups in the GPU's
+    // flash attention at the same time (the Neural Engine is idle here: the halves have joined for this layer)
+    {
+        static const int min_rows = rem5_getenv("REM5_ANE_ATTN_MIN") ? atoi(rem5_getenv("REM5_ANE_ATTN_MIN")) : 512;
+        const int HQ = (int) (n_head / n_head_kv);
+        appllama::attn_ud * aud = nullptr;
+        if (n_tokens >= min_rows && n_head_kv > 1 && n_head % n_head_kv == 0 && cparams.flash_attn && !cparams.training &&
+            !inp->self_attn_mask.rows && !inp->self_k_rot[il] && !inp->self_v_rot[il] && n_embd_head == 256) {
+            aud = appllama::ane_attn_ud(&model, il, (int) hparams.n_layer(), (int) n_embd_head, HQ);
+        }
+        const int n_kv_now = aud ? (int) inp->mctx->get_n_kv() : 0;
+        // REM5_ANE_ATTN_MINKV: only from this KV length on (shallow attention is short: the copies and sync cost more)
+        static const int min_kv = rem5_getenv("REM5_ANE_ATTN_MINKV") ? atoi(rem5_getenv("REM5_ANE_ATTN_MINKV")) : 0;
+        if (aud && n_tokens <= appllama::ane_attn_ud_max_rows(aud) && n_kv_now <= appllama::ane_attn_ud_max_kv(aud) && n_kv_now >= min_kv) {
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Vcur);
+            ggml_build_forward_expand(gf, Kcur);
+            const auto * mctx_cur = inp->mctx;
+            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+            ggml_tensor * k = mctx_cur->get_k(ctx0, il);   // [D, n_head_kv, n_kv, streams]
+            ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+            if (v->nb[1] <= v->nb[2] && k->ne[3] == 1 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) {
+                ggml_tensor * mask = inp->self_attn_mask.raw;
+                ggml_tensor * k0 = ggml_view_2d(ctx0, k, n_embd_head, k->ne[2], k->nb[2], 0);
+                ggml_tensor * v0 = ggml_view_2d(ctx0, v, n_embd_head, v->ne[2], v->nb[2], 0);
+                ggml_tensor * started = appllama::ane_attn_start(ctx0, Qcur, k0, v0, mask, aud);
+                ggml_build_forward_expand(gf, started);
+                ggml_tensor * qg = ggml_view_3d(ctx0, Qcur, n_embd_head, n_head - HQ, n_tokens, Qcur->nb[1], Qcur->nb[2], HQ * Qcur->nb[1]);
+                ggml_tensor * kg = ggml_view_4d(ctx0, k, n_embd_head, n_head_kv - 1, k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], k->nb[1]);
+                ggml_tensor * vg = ggml_view_4d(ctx0, v, n_embd_head, n_head_kv - 1, v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], v->nb[1]);
+                ggml_tensor * g = build_attn_mha(qg, kg, vg, nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                ggml_tensor * a = appllama::ane_attn_join(ctx0, started, (int) n_embd_head, HQ, (int) n_tokens, aud);
+                a = ggml_reshape_2d(ctx0, a, n_embd_head * HQ, n_tokens);
+                cur = ggml_concat(ctx0, a, g, 0);
+            }
+        }
+    }
+#endif
+    if (!cur) {
     cur = build_attn(inp,
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    }
     cb(cur, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);

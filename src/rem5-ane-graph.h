@@ -20,6 +20,17 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
 bool ane_layer_has_rows2(const void * model_key, int il);   // the layer has a 256-row program
 layer_ud * ane_layer_ud(const void * model_key, int il, int slot = 0);   // slot 1: the second half of a batch (x2 / y2)
 
+// rem5 (11/30): the first KV group of a full-attention layer on the Neural Engine (REM5_ANE_ATTN=1); nullptr if off
+struct ane_attn;
+struct attn_ud { ane_attn * t; int il; };
+attn_ud * ane_attn_ud(const void * model_key, int il, int n_layer, int D, int HQ);
+int ane_attn_ud_max_kv(const attn_ud * u);
+int ane_attn_ud_max_rows(const attn_ud * u);
+// start: q F32 [D, heads, tokens] (its first HQ heads), k / v F16 [D, n_kv] views of the group's head, mask F16 [n_kv, tokens];
+// join: F32 [D, HQ, tokens]
+ggml_tensor * ane_attn_start(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * mask, attn_ud * ud);
+ggml_tensor * ane_attn_join(ggml_context * ctx, ggml_tensor * started, int D, int HQ, int n_tokens, attn_ud * ud);
+
 // Custom ops: start the layer's slice on x (before the GPU's share), and join it (an F32 [n_embd, n_tokens] tensor).
 ggml_tensor * ane_start(ggml_context * ctx, ggml_tensor * x, layer_ud * ud);
 ggml_tensor * ane_join(ggml_context * ctx, ggml_tensor * started, int n_embd, int n_tokens, layer_ud * ud);

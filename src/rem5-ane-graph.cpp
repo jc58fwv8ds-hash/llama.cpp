@@ -62,6 +62,10 @@ struct model_ane { ane_ffn * a = nullptr; bool tried = false; std::vector<layer_
 static std::mutex g_mu;
 static std::map<const void *, model_ane> g_models;
 
+// rem5 (11/30): one KV group of the full-attention layers on the Neural Engine (REM5_ANE_ATTN=1)
+struct model_attn { ane_attn * t = nullptr; bool tried = false; std::vector<attn_ud> uds; };
+static std::map<const void *, model_attn> g_attn;
+
 #ifdef REM5_ANE_METAL
 static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc, void * src_buf, size_t src_offs, void * dst_buf, size_t dst_offs);
 #endif
@@ -122,6 +126,25 @@ bool ane_layer_has_rows2(const void * model_key, int il) {
     return it != g_models.end() && it->second.a && ane_ffn_has_rows2(it->second.a, il);
 }
 
+attn_ud * ane_attn_ud(const void * model_key, int il, int n_layer, int D, int HQ) {
+    static const bool on = rem5_getenv("REM5_ANE_ATTN") && atoi(rem5_getenv("REM5_ANE_ATTN")) != 0;
+    if (!on) return nullptr;
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_models.find(model_key);
+    if (it == g_models.end() || !it->second.a || !ane_ffn_metal_ready(it->second.a)) return nullptr;   // the FFN slice sets up the hook
+    model_attn & m = g_attn[model_key];
+    if (!m.tried) {
+        m.tried = true;
+        m.t = ane_attn_create(it->second.a, n_layer, D, HQ);
+        if (m.t) { m.uds.resize(n_layer); for (int i = 0; i < n_layer; i++) m.uds[i] = { m.t, i }; }
+    }
+    if (!m.t || !ane_attn_metal_ready(m.t) || il >= (int) m.uds.size()) return nullptr;
+    return &m.uds[il];
+}
+
+int ane_attn_ud_max_kv(const attn_ud * u) { return u ? ane_attn_max_kv(u->t) : 0; }
+int ane_attn_ud_max_rows(const attn_ud * u) { return u ? ane_attn_max_rows(u->t) : 0; }
+
 layer_ud * ane_layer_ud(const void * model_key, int il, int slot) {
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_models.find(model_key);
@@ -147,6 +170,11 @@ static void join_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+static void attn_start_cb(ggml_tensor * dst, int ith, int nth, void * ud) { (void) dst; (void) ith; (void) nth; (void) ud;
+    GGML_ABORT("rem5 ANE attn: the GPU-driven path only"); }
+static void attn_join_cb(ggml_tensor * dst, int ith, int nth, void * ud) { (void) dst; (void) ith; (void) nth; (void) ud;
+    GGML_ABORT("rem5 ANE attn: the GPU-driven path only"); }
+
 #ifdef REM5_ANE_METAL
 // the layout ggml_custom_4d keeps in op_params (ggml-impl.h, struct ggml_custom_op_params)
 struct custom_params { ggml_custom_op_t fun; int n_tasks; void * userdata; };
@@ -158,6 +186,23 @@ static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc
     if (node->op != GGML_OP_CUSTOM) return false;
     custom_params p;
     memcpy(&p, node->op_params, sizeof(p));
+    if (p.fun == attn_start_cb || p.fun == attn_join_cb) {
+        auto * u = (attn_ud *) p.userdata;
+        if (!ane_attn_metal_ready(u->t)) return false;
+        if (!enc) return true;
+        if (p.fun == attn_start_cb) {
+            const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * m = node->src[3];
+            ane_attn_io io = {};
+            io.q = src_buf; io.qo = src_offs; io.q_nb1 = (int64_t) q->nb[1]; io.q_nb2 = (int64_t) q->nb[2];
+            GGML_ASSERT(ggml_metal_appl_buffer_of(k, &io.k, &io.ko) && ggml_metal_appl_buffer_of(v, &io.v, &io.vo) && ggml_metal_appl_buffer_of(m, &io.m, &io.mo));
+            io.k_nb = (int64_t) k->nb[1]; io.v_nb = (int64_t) v->nb[1]; io.m_nb1 = (int64_t) m->nb[1];
+            io.n_tok = (int) q->ne[2]; io.n_kv = (int) k->ne[1];
+            ane_attn_metal_start(u->t, u->il, enc, io, ev_tramp, obj_tramp);
+        } else {
+            ane_attn_metal_join(u->t, u->il, enc, dst_buf, dst_offs, (int) node->ne[2], ev_tramp, obj_tramp);
+        }
+        return true;
+    }
     if (p.fun != start_cb && p.fun != join_cb) return false;
     auto * u = (layer_ud *) p.userdata;
     if (!ane_ffn_metal_ready(u->a)) return false;
@@ -171,6 +216,16 @@ static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc
     return true;
 }
 #endif
+
+ggml_tensor * ane_attn_start(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * mask, attn_ud * ud) {
+    ggml_tensor * args[4] = { q, k, v, mask };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 4, attn_start_cb, 1, ud);
+}
+
+ggml_tensor * ane_attn_join(ggml_context * ctx, ggml_tensor * started, int D, int HQ, int n_tokens, attn_ud * ud) {
+    ggml_tensor * args[1] = { started };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, D, HQ, n_tokens, 1, args, 1, attn_join_cb, 1, ud);
+}
 
 ggml_tensor * ane_start(ggml_context * ctx, ggml_tensor * x, layer_ud * ud) {
     ggml_tensor * args[1] = { x };

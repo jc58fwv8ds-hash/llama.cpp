@@ -66,6 +66,8 @@ GGML_BACKEND_API void ggml_metal_appl_set_custom_hook(ggml_metal_appl_custom_hoo
 // within a hook: the raw id<MTLComputeCommandEncoder>, and an event signal / wait between two compute encoders
 GGML_BACKEND_API void * ggml_metal_appl_encoder_obj(struct ggml_metal_encoder * encoder);
 GGML_BACKEND_API void   ggml_metal_appl_encoder_event(struct ggml_metal_encoder * encoder, void * shared_event, uint64_t value, bool wait);
+// within a hook: the id<MTLBuffer> and offset of any tensor of the graph (a node's other sources)
+GGML_BACKEND_API bool   ggml_metal_appl_buffer_of(const struct ggml_tensor * t, void ** buf, size_t * offs);
 
 #ifdef __cplusplus
 }

@@ -36,6 +36,14 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     return ggml_metal_buffer_get_id(ctx, t);
 }
 
+// rem5: the buffer of any tensor, for the custom-op hook (ggml-metal.h)
+extern "C" bool ggml_metal_appl_buffer_of(const struct ggml_tensor * t, void ** buf, size_t * offs) {
+    if (!t) return false;
+    const ggml_metal_buffer_id b = ggml_metal_get_buffer_id(t);
+    *buf = b.metal; *offs = b.offs;
+    return b.metal != nullptr;
+}
+
 struct ggml_metal_op {
     ggml_metal_op(
         ggml_metal_device_t dev,
