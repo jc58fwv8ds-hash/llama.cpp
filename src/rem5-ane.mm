@@ -46,6 +46,12 @@ static const int kBuckets[] = { 256, 512, 1024 };
 // const mode: the one row count programs are built for - a batch, or half of one when its halves interleave
 static int const_rows_now() { static const int v = rem5_getenv("REM5_HALVES") && atoi(rem5_getenv("REM5_HALVES")) ? 512 : 1024; return v; }
 #define kConstRows (const_rows_now())
+// REM5_ANE_ROWS2: a second, smaller row count (256) built beside kConstRows, for the smaller half of an odd-sized batch
+static int rows2_now() {
+    static const int v = [] { const char * e = rem5_getenv("REM5_ANE_ROWS2"); const int r = e ? atoi(e) : 0;
+                              return (r == 256 && const_rows_now() == 512) ? r : 0; }();
+    return v;
+}
 
 struct surf {
     IOSurfaceRef s = nullptr;
@@ -151,6 +157,7 @@ struct ane_ffn {
     id<MTLComputePipelineState> p_in = nil, p_out = nil;
     std::vector<id<MTLSharedEvent>> ev_start, ev_done;
     std::vector<uint64_t> n_start, n_join;
+    std::vector<int> big0;                   // per layer: the last first half used the kConstRows program (REM5_ANE_ROWS2)
     MTLSharedEventListener * listener = nil;
     bool metal = false;
 };
@@ -409,10 +416,13 @@ static bool ready_const(ane_ffn * m) {
         // one row count only: 3 per layer (192 programs) ran out of Neural Engine resources ("no ANE resources");
         // a batch of other rows runs on the GPU alone (ane_share_channels)
         for (int rows : kBuckets) {
-            if (rows != kConstRows) { m->cmodels.push_back({}); m->requests.push_back({}); m->requests2.push_back({}); program d; m->progs.push_back(d); continue; }
+            if (rows != kConstRows && rows != rows2_now()) { m->cmodels.push_back({}); m->requests.push_back({}); m->requests2.push_back({}); program d; m->progs.push_back(d); continue; }
             std::vector<id> models, r0, r1;
+            // REM5_ANE_ROWS2_LAYERS=N: the 256-row programs for layers 0..N-1 only (a second full set does not stay
+            // resident: each switch between the sets costs 5-7 s, 11/30)
+            static const int r2_layers = [] { const char * e = rem5_getenv("REM5_ANE_ROWS2_LAYERS"); return e ? atoi(e) : 1 << 20; }();
             for (size_t il = 0; il < m->layers.size(); il++) {
-                if (!m->layers[il].set) { models.push_back(nil); r0.push_back(nil); r1.push_back(nil); continue; }
+                if (!m->layers[il].set || (rows == rows2_now() && (int) il >= r2_layers)) { models.push_back(nil); r0.push_back(nil); r1.push_back(nil); continue; }
                 program pr;
                 id model = build_const_program(m, (int) il, rows, pr);
                 if (!model) { m->ok = false; return false; }
@@ -437,7 +447,7 @@ static bool ready_const(ane_ffn * m) {
             }
         }
         size_t nprog = 0; for (const auto & b : m->cmodels) for (id x : b) nprog += x != nil;
-        fprintf(stderr, "rem5 ANE: %zu const programs (%d rows) ready in %.1f s\n", nprog, kConstRows,
+        fprintf(stderr, "rem5 ANE: %zu const programs (%d rows%s) ready in %.1f s\n", nprog, kConstRows, rows2_now() ? " and 256" : "",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return m->ok;
@@ -493,7 +503,8 @@ static int bucket_of(int rows) {
     // surface is left as it was and its rows are not read back (rows are independent in the FFN)
     if (const_mode()) {
         if (rows > kConstRows) return -1;
-        for (size_t b = 0; b < sizeof(kBuckets)/sizeof(kBuckets[0]); b++) if (kBuckets[b] == kConstRows) return (int) b;
+        for (size_t b = 0; b < sizeof(kBuckets)/sizeof(kBuckets[0]); b++)
+            if ((kBuckets[b] == kConstRows || kBuckets[b] == rows2_now()) && rows <= kBuckets[b]) return (int) b;
         return -1;
     }
     for (size_t b = 0; b < sizeof(kBuckets)/sizeof(kBuckets[0]); b++) if (rows <= kBuckets[b]) return (int) b;
@@ -627,7 +638,13 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
     id<MTLSharedEvent> es = a->ev_start[il], ed = a->ev_done[il];
     // APPLLAMA_ANE_SAMELAYER=N (timing diagnosis only, wrong output): every layer evaluates layer N's weights
     static const int same = rem5_getenv("REM5_ANE_SAMELAYER") ? atoi(rem5_getenv("REM5_ANE_SAMELAYER")) : -1;
-    const int bk = bucket_of(rows), lk = same >= 0 ? same : il;
+    // the two halves of a layer use one program size: alternating 512- and 256-row programs makes every evaluation
+    // ~60 ms instead of 8-16 (11/30), so a second half after a 512-row first half takes the 512-row program
+    if ((int) a->big0.size() <= il) a->big0.resize(il + 1, 0);
+    int bk = bucket_of(rows);
+    if (slot == 0) a->big0[il] = rows > rows2_now();
+    else if (a->big0[il] && rows2_now() > 0) bk = bucket_of(kConstRows);
+    const int lk = same >= 0 ? same : il;
     id model = const_mode() ? a->cmodels[bk][lk] : a->progs[bk].model; id req = (slot ? a->requests2 : a->requests)[bk][lk]; id client = a->client;
     static const bool trace = rem5_getenv("REM5_ANE_TRACE") != nullptr;
     if (trace) fprintf(stderr, "ane start encode il=%d v=%llu rows=%d\n", il, (unsigned long long) v, rows);
@@ -637,8 +654,11 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
         auto t0 = std::chrono::steady_clock::now();
         NSError * err = nil;
         const BOOL ok = [client evaluateWithModel:model options:@{} request:req qos:kQos error:&err];
-        a->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        a->ms += dms;
         a->evals++;
+        static const bool times = rem5_getenv("REM5_ANE_TIMES") != nullptr;   // diagnosis: one line per evaluation
+        if (times) fprintf(stderr, "ane eval il=%d rows=%d bucket=%d slot=%d %.2f ms\n", il, rows, bk, slot, dms);
         if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "rem5 ANE: evaluate failed: %s\n", err.description.UTF8String); }
         ed.signaledValue = v;   // also on failure, so the GPU does not wait forever (the run aborts on a->ok)
     }];
@@ -655,6 +675,12 @@ void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * enc_obj_holder, vo
 }
 
 int ane_ffn_const_rows(void) { return const_mode() ? kConstRows : 0; }
+int ane_ffn_const_rows2(void) { return const_mode() ? rows2_now() : 0; }
+bool ane_ffn_has_rows2(const ane_ffn * a, int il) {
+    if (!a || rows2_now() == 0) return false;
+    const int b = bucket_of(rows2_now());
+    return b >= 0 && b < (int) a->cmodels.size() && il < (int) a->cmodels[b].size() && a->cmodels[b][il] != nil;
+}
 
 bool ane_ffn_has_layer(const ane_ffn * a, int il) { return a && il < (int) a->layers.size() && a->layers[il].set; }
 

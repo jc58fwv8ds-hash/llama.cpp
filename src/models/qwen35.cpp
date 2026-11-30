@@ -162,7 +162,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         // appllama halves: layers 0 .. n_layer-2 on the batch's two halves, interleaved so that the Neural Engine's FFN
         // slice of one half runs while the GPU works on the other; the last layer (output rows) runs on the whole batch
         // the first half has 512 rows; the second the rest (512 for a full batch, fewer for an odd-sized one)
-        const int64_t T2 = 512, T2b = n_tokens - T2;
+        // with 256-row programs (REM5_ANE_ROWS2) a batch of 512 rows or fewer splits as 256 + the rest
+        const int64_t T2 = (n_tokens > 512 || appllama::ane_rows2() == 0) ? 512 : appllama::ane_rows2(), T2b = n_tokens - T2;
         ggml_tensor * h[2] = {
             ggml_view_2d(ctx0, inpL, n_embd, T2,  inpL->nb[1], 0),
             ggml_view_2d(ctx0, inpL, n_embd, T2b, inpL->nb[1], T2 * inpL->nb[1]) };
@@ -538,7 +539,12 @@ bool llama_model_qwen35::graph::appl_halves_ok(int64_t n_tokens) const {
     const auto * rc = mctx_h ? mctx_h->get_recr() : nullptr;
     // REM5_HALVES_MIN: the smallest second half (an odd-sized batch of 512 + that or more rows also runs as halves)
     static const int min_b = [] { const char * e = rem5_getenv("REM5_HALVES_MIN"); return e ? atoi(e) : 256; }();   // 768 rows +12%, 896 +19%; 705 and less no gain (11/30)
-    return on && n_tokens <= 2 * 512 && n_tokens >= 512 + std::max(1, min_b) && ubatch.n_seqs == 1 && ubatch.equal_seqs() && (!loras || loras->empty()) &&
+    // with 256-row programs: REM5_HALVES_MIN2 (default 64) is the smallest second half, after 512 or after 256 rows
+    static const int min_b2 = [] { const char * e = rem5_getenv("REM5_HALVES_MIN2"); return e ? atoi(e) : 128; }();   // 384 rows +8%, 320 none (11/30)
+    const int r2 = appllama::ane_rows2();
+    // above 512 rows both halves use the 512-row programs (the sizes are not mixed in a layer), so min_b applies there
+    const bool size_ok = (r2 > 0 && n_tokens <= 512) ? n_tokens >= r2 + std::max(1, min_b2) : n_tokens >= 512 + std::max(1, min_b);
+    return on && n_tokens <= 2 * 512 && size_ok && ubatch.n_seqs == 1 && ubatch.equal_seqs() && (!loras || loras->empty()) &&
            rc && (rc->is_tape() || cparams.n_rs_seq == 0);
 #else
     GGML_UNUSED(n_tokens);
@@ -558,6 +564,8 @@ llama_model_qwen35::graph::appl_ffn_pend llama_model_qwen35::graph::appl_ffn_beg
         for (int i = 0; i < (int) hparams.n_layer(); i++) all.push_back({ model.layers[i].ffn_gate, model.layers[i].ffn_up, model.layers[i].ffn_down });
         appllama::ane_ffn * a = appllama::ane_for_model(&model, (int) n_embd, n_ff_l, C, (int) hparams.n_layer(), all);
         appllama::layer_ud * ud = a ? appllama::ane_layer_ud(&model, il, slot) : nullptr;
+        // a batch of 512 rows or fewer runs its halves on the 256-row programs: a layer without one runs on the GPU
+        if (ud && n_tokens <= 512 && !appllama::ane_layer_has_rows2(&model, il)) ud = nullptr;
         if (ud) {
             ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
             p.started = appllama::ane_start(ctx0, x, ud);

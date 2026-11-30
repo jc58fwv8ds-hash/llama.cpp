@@ -21,10 +21,14 @@
 
 namespace appllama {
 
+int ane_rows2() { return ane_ffn_const_rows2(); }
+
 int ane_share_channels(int n_ff, int n_tokens, bool half) {
     static const double share = [] { const char * e = rem5_getenv("REM5_ANE"); return e ? atof(e) : 0.0; }();
     static const int min_rows = [] { const char * e = rem5_getenv("REM5_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
-    if (share <= 0.0 || n_tokens < min_rows || n_tokens > 1024) return 0;
+    // a half's minimum (REM5_ANE_HALF_MIN, default 64): with a 256-row program a small second half is cheap on the Neural Engine
+    static const int half_min = [] { const char * e = rem5_getenv("REM5_ANE_HALF_MIN"); return e ? atoi(e) : 64; }();
+    if (share <= 0.0 || n_tokens < (half && ane_ffn_const_rows2() > 0 ? half_min : min_rows) || n_tokens > 1024) return 0;
     // a half of a batch (the second half of an odd-sized one) may have fewer rows than the programs: the other half's GPU
     // work covers the Neural Engine's fixed time. A batch on its own does not (256 rows: 242 -> 187 tok/s, 11/30), unless
     // REM5_ANE_PAD=1.
@@ -76,10 +80,17 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
     if (!a) { fprintf(stderr, "rem5 ANE: the Neural Engine client is unavailable; the GPU runs the FFN alone\n"); return nullptr; }
     const int g0 = n_ff - C;
     std::vector<float> gate((size_t) C * n_embd), up((size_t) C * n_embd), down((size_t) n_embd * C);
+    auto loaded = [&](const ffn_tensors & t) {
+        return t.gate && t.up && t.down && t.gate->data && t.up->data && t.down->data && t.gate->buffer && t.up->buffer && t.down->buffer;
+    };
+    // with the 256-row programs the Neural Engine holds one program too many (127 load, 11/30): the last decoder layer,
+    // which runs on the whole batch after the halves and so never on the Neural Engine, gets none
+    int skip = -1;
+    if (ane_ffn_const_rows2() > 0) for (int il = 0; il < n_layer; il++) if (loaded(layers[il])) skip = il;
     for (int il = 0; il < n_layer; il++) {
         const ffn_tensors & t = layers[il];
-        if (!t.gate || !t.up || !t.down || !t.gate->data || !t.up->data || !t.down->data ||
-            !t.gate->buffer || !t.up->buffer || !t.down->buffer) {   // not loaded (e.g. an MTP layer)
+        if (il == skip) continue;
+        if (!loaded(t)) {   // not loaded (e.g. an MTP layer)
             if (rem5_getenv("REM5_ANE_DEBUG")) fprintf(stderr, "rem5 ANE: layer %d skipped (gate %p data %p buffer %p)\n", il, (void *) t.gate, t.gate ? t.gate->data : nullptr, t.gate ? (void *) t.gate->buffer : nullptr);
             continue;
         }
@@ -103,6 +114,12 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
     m.have.resize(n_layer);
     for (int il = 0; il < n_layer; il++) m.have[il] = ane_ffn_has_layer(a, il);
     return a;
+}
+
+bool ane_layer_has_rows2(const void * model_key, int il) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_models.find(model_key);
+    return it != g_models.end() && it->second.a && ane_ffn_has_rows2(it->second.a, il);
 }
 
 layer_ud * ane_layer_ud(const void * model_key, int il, int slot) {
