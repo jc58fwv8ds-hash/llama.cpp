@@ -3130,7 +3130,11 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     // APPLLAMA_T32MX (default on): the accumulator in registers (the cooperative tensor carried across the K loop was
     // spilled: 16 stack stores per step at 16 rows, seen in the machine code)
     static const bool mx = [] { const char * e = rem5_getenv("REM5_T32MX"); return !e || strcmp(e, "0") != 0; }();
-    snprintf(name, sizeof(name), mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
+    // REM5_T32MO (G4): the decode overlapped with the matrix units (two stages per simdgroup)
+    static const bool mo = [] { const char * e = rem5_getenv("REM5_T32MO"); return e && strcmp(e, "0") != 0; }();
+    // REM5_T32RC (G4): the decoded weights as the right input's cooperative tensor (no threadgroup stage)
+    static const bool rc = [] { const char * e = rem5_getenv("REM5_T32RC"); return e && strcmp(e, "0") != 0; }();
+    snprintf(name, sizeof(name), (mx && rc) ? "kernel_rem5_t32rc_iq2_xxs_4_r%d" : (mx && mo) ? "kernel_rem5_t32mo_iq2_xxs_4_r%d" : mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
@@ -3141,7 +3145,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
     ggml_metal_encoder_dispatch_threadgroups(enc, (a.K/4 + 255)/256, 16*NR, 1, 256, 1, 1);
     ggml_metal_encoder_memory_barrier(enc);
-    const size_t smem = std::max((size_t) 4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) + 256*8 + 128;
+    const size_t smem = std::max((size_t) (mx && mo ? 2 : 1)*4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) + 256*8 + 128;
     ggml_metal_encoder_set_pipeline(enc, p);
     ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
     ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
