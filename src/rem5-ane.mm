@@ -132,7 +132,8 @@ struct ane_ffn {
     std::vector<std::vector<id>> requests;   // [bucket][layer]
     std::vector<std::vector<id>> requests2;  // the same on x2 / y2
     std::vector<std::vector<id>> cmodels;    // const mode: [bucket][layer] programs with the layer's weights inside
-    struct cw { uint64_t g, sg, u, su, d, sd; };
+    // per channel chunk (each its own blob: a BLOBFILE offset must point at a blob's 64-byte record, not inside its data)
+    struct cw { uint64_t g, sg, u, su, d, sd; std::vector<uint64_t> gk, sgk, uk, suk, dk; };
     std::vector<cw> cofs;                    // const mode: blob offsets per layer
     std::vector<std::string> cache_dirs;     // const mode: this run's weight directories (others are removed)
     dispatch_queue_t queue = nullptr;
@@ -266,15 +267,42 @@ static void fill_scales(surf & s, const std::vector<_Float16> & v) {
     IOSurfaceUnlock(s.s, 0, nil);
 }
 
+// REM5_ANE_CHUNKS (default 2): the FFN slice split into channel chunks inside each program. A program's weights over
+// ~67 MB run slower on the Neural Engine: C = 8704 in one piece 9.0 TFLOPS, as 2 x 4352 11.9 TFLOPS (R = 512, 11/30)
+static int rem5_ane_chunks(int C) {
+    static const int want = [] { const char * e = rem5_getenv("REM5_ANE_CHUNKS"); return e ? atoi(e) : 2; }();
+    int k = want > 1 ? want : 1;
+    while (k > 1 && (C % k != 0 || (C / k) % 64 != 0)) k--;
+    return k;
+}
+
 bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down) {
     layer_w & w = a->layers[il];
     const int H = a->n_embd, C = a->C;
     if (const_mode()) {
         std::vector<int8_t> q; std::vector<_Float16> sc;
         blobs b; ane_ffn::cw o;
-        quant_rows(gate, C, H, H, q, sc); o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1);
-        quant_rows(up,   C, H, H, q, sc); o.u = b.add(q.data(), q.size(), 4); o.su = b.add(sc.data(), sc.size()*2, 1);
-        quant_rows(down, H, C, C, q, sc); o.d = b.add(q.data(), q.size(), 4); o.sd = b.add(sc.data(), sc.size()*2, 1);
+        const int Kc = rem5_ane_chunks(C), Cc = C / Kc;
+        o.gk.clear(); o.sgk.clear(); o.uk.clear(); o.suk.clear();
+        // chunked: only the chunk blobs are written (the whole-tensor blobs would double the cache, 8.6 -> 16 GB)
+        quant_rows(gate, C, H, H, q, sc); if (Kc == 1) { o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1); }
+        if (Kc > 1) for (int k = 0; k < Kc; k++) {
+            o.gk.push_back(b.add(q.data() + (size_t) k * Cc * H, (size_t) Cc * H, 4)); o.sgk.push_back(b.add(sc.data() + (size_t) k * Cc, (size_t) Cc * 2, 1));
+        }
+        quant_rows(up,   C, H, H, q, sc); if (Kc == 1) { o.u = b.add(q.data(), q.size(), 4); o.su = b.add(sc.data(), sc.size()*2, 1); }
+        if (Kc > 1) for (int k = 0; k < Kc; k++) {
+            o.uk.push_back(b.add(q.data() + (size_t) k * Cc * H, (size_t) Cc * H, 4)); o.suk.push_back(b.add(sc.data() + (size_t) k * Cc, (size_t) Cc * 2, 1));
+        }
+        quant_rows(down, H, C, C, q, sc); if (Kc == 1) o.d = b.add(q.data(), q.size(), 4); o.sd = b.add(sc.data(), sc.size()*2, 1);
+        {   // the down weights again as K column chunks [H][C/K] (the program splits the channels, rem5_ane_chunks)
+            const int K = rem5_ane_chunks(C), Ck = C / K;
+            std::vector<int8_t> part((size_t) H * Ck);
+            o.dk.clear();
+            if (K > 1) for (int k = 0; k < K; k++) {
+                for (int h = 0; h < H; h++) memcpy(part.data() + (size_t) h * Ck, q.data() + (size_t) h * C + (size_t) k * Ck, Ck);
+                o.dk.push_back(b.add(part.data(), part.size(), 4));
+            }
+        }
         // one directory per weight content, kept and reused across runs (a run writes ~5.5 GB of these at share 0.33:
         // per-process temporary directories filled the disk); entries of other contents are removed once all are ready
         uint64_t hsh = 1469598103934665603ull ^ b.f.size();
@@ -321,12 +349,35 @@ static id build_const_program(ane_ffn * a, int il, int rows, program & pr) {
     auto line = [&](const std::string & t) { B += "        " + t + ";\n"; };
     line("tensor<fp16, " + dims(rows, H) + "> x_t = tensor_buffer_to_tensor<ios17>(input = x)");
     line(t2(rows, H) + " x2 = reshape(x = x_t, shape = tensor<int32, [2]>([" + S(rows) + ", " + S(H) + "]))");
+    const int K = (int) o.dk.size() > 1 ? (int) o.dk.size() : 1;
+    if (K == 1) {
     line(cw("wg", C, H, o.g, o.sg)); line(cw("wu", C, H, o.u, o.su)); line(cw("wd", H, C, o.d, o.sd));
     line(t2(rows, C) + " g = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wg)");
     line(t2(rows, C) + " u = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wu)");
     line(t2(rows, C) + " sg = silu(x = g)");
     line(t2(rows, C) + " h = mul(x = sg, y = u)");
     line(t2(rows, H) + " d = matmul(transpose_x = bool(false), transpose_y = bool(true), x = h, y = wd)");
+    } else {
+        // channel chunks: gate/up rows [k*Ck, (k+1)*Ck) and down columns of chunk k, each from its own blob
+        const uint32_t Ck = C / K;
+        std::string sum;
+        for (int k = 0; k < K; k++) {
+            const std::string ks = S(k);
+            line(cw(("wg" + ks).c_str(), Ck, H, o.gk[k], o.sgk[k]));
+            line(cw(("wu" + ks).c_str(), Ck, H, o.uk[k], o.suk[k]));
+            line(cw(("wd" + ks).c_str(), H, Ck, o.dk[k], o.sd));
+            line(t2(rows, Ck) + " g" + ks + " = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wg" + ks + ")");
+            line(t2(rows, Ck) + " u" + ks + " = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wu" + ks + ")");
+            line(t2(rows, Ck) + " s" + ks + " = silu(x = g" + ks + ")");
+            line(t2(rows, Ck) + " h" + ks + " = mul(x = s" + ks + ", y = u" + ks + ")");
+            line(t2(rows, H) + " d" + ks + " = matmul(transpose_x = bool(false), transpose_y = bool(true), x = h" + ks + ", y = wd" + ks + ")");
+            if (k == 0) sum = "d0";
+            else {
+                const std::string nm = k == K - 1 ? std::string("d") : "a" + ks;
+                line(t2(rows, H) + " " + nm + " = add(x = " + sum + ", y = d" + ks + ")"); sum = nm;
+            }
+        }
+    }
     line("tensor<fp16, " + dims(rows, H) + "> d4 = reshape(x = d, shape = tensor<int32, [4]>([1, 1, " + S(rows) + ", " + S(H) + "]))");
     line(btype(a->y, rows) + " y = tensor_to_tensor_buffer<ios17>(input = d4, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + strides_of(a->y, rows) + "))");
     const std::string mil = "program(1.3)\n{\n    func main<ios18>(" + btype(a->x, rows) + " x) {\n" + B + "    } -> (y);\n}\n";
