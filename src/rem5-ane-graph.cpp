@@ -21,11 +21,15 @@
 
 namespace appllama {
 
-int ane_share_channels(int n_ff, int n_tokens) {
+int ane_share_channels(int n_ff, int n_tokens, bool half) {
     static const double share = [] { const char * e = rem5_getenv("REM5_ANE"); return e ? atof(e) : 0.0; }();
     static const int min_rows = [] { const char * e = rem5_getenv("REM5_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
     if (share <= 0.0 || n_tokens < min_rows || n_tokens > 1024) return 0;
-    if (ane_ffn_const_rows() > 0 && n_tokens != ane_ffn_const_rows()) return 0;
+    // a half of a batch (the second half of an odd-sized one) may have fewer rows than the programs: the other half's GPU
+    // work covers the Neural Engine's fixed time. A batch on its own does not (256 rows: 242 -> 187 tok/s, 11/30), unless
+    // REM5_ANE_PAD=1.
+    static const bool pad = [] { const char * e = rem5_getenv("REM5_ANE_PAD"); return e && atoi(e) != 0; }();
+    if (ane_ffn_const_rows() > 0 && ((half || pad) ? n_tokens > ane_ffn_const_rows() : n_tokens != ane_ffn_const_rows())) return 0;
     const double f = share >= 1.0 ? 1.0 / 3.0 : share;     // APPLLAMA_ANE=1 means the default third
     int c = (int) (n_ff * f) / 256 * 256;
     return c >= 256 && c < n_ff ? c : 0;

@@ -489,6 +489,13 @@ bool ane_ffn_ready(const ane_ffn * a) {
 }
 
 static int bucket_of(int rows) {
+    // const mode: the one program (kConstRows) also takes fewer rows - those are copied in and out, the rest of the
+    // surface is left as it was and its rows are not read back (rows are independent in the FFN)
+    if (const_mode()) {
+        if (rows > kConstRows) return -1;
+        for (size_t b = 0; b < sizeof(kBuckets)/sizeof(kBuckets[0]); b++) if (kBuckets[b] == kConstRows) return (int) b;
+        return -1;
+    }
     for (size_t b = 0; b < sizeof(kBuckets)/sizeof(kBuckets[0]); b++) if (rows <= kBuckets[b]) return (int) b;
     return -1;
 }

@@ -12,7 +12,7 @@ struct ffn_tensors { const ggml_tensor * gate; const ggml_tensor * up; const ggm
 
 // Intermediate channels the Neural Engine takes for a batch of n_tokens (APPLLAMA_ANE: 1 = a third, or a fraction);
 // 0 when the slice is off or the batch is outside the prompt-reading range.
-int ane_share_channels(int n_ff, int n_tokens);
+int ane_share_channels(int n_ff, int n_tokens, bool half = false);
 
 // The model's slice, built once (its int8 weights dequantized from the model's tensors); nullptr if unavailable.
 ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int n_layer, const std::vector<ffn_tensors> & layers);

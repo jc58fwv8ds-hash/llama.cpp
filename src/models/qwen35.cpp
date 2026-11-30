@@ -161,10 +161,11 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     if (appl_halves_ok(n_tokens)) {
         // appllama halves: layers 0 .. n_layer-2 on the batch's two halves, interleaved so that the Neural Engine's FFN
         // slice of one half runs while the GPU works on the other; the last layer (output rows) runs on the whole batch
-        const int64_t T2 = n_tokens / 2;
+        // the first half has 512 rows; the second the rest (512 for a full batch, fewer for an odd-sized one)
+        const int64_t T2 = 512, T2b = n_tokens - T2;
         ggml_tensor * h[2] = {
-            ggml_view_2d(ctx0, inpL, n_embd, T2, inpL->nb[1], 0),
-            ggml_view_2d(ctx0, inpL, n_embd, T2, inpL->nb[1], T2 * inpL->nb[1]) };
+            ggml_view_2d(ctx0, inpL, n_embd, T2,  inpL->nb[1], 0),
+            ggml_view_2d(ctx0, inpL, n_embd, T2b, inpL->nb[1], T2 * inpL->nb[1]) };
         appl_ffn_pend pend1; ggml_tensor * res1 = nullptr; bool have_pend1 = false;
         auto finish = [&](const appl_ffn_pend & p, ggml_tensor * residual, int il_) {
             ggml_tensor * o = ggml_add(ctx0, appl_ffn_end(p), residual);
@@ -198,9 +199,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                 c = ggml_add(ctx0, c, full);
                 ggml_tensor * post = build_norm(c, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
                 ggml_tensor * r0 = ggml_view_2d(ctx0, c, n_embd, T2, c->nb[1], 0);
-                ggml_tensor * r1 = ggml_view_2d(ctx0, c, n_embd, T2, c->nb[1], T2 * c->nb[1]);
+                ggml_tensor * r1 = ggml_view_2d(ctx0, c, n_embd, T2b, c->nb[1], T2 * c->nb[1]);
                 ggml_tensor * q0 = ggml_cont(ctx0, ggml_view_2d(ctx0, post, n_embd, T2, post->nb[1], 0));
-                ggml_tensor * q1 = ggml_cont(ctx0, ggml_view_2d(ctx0, post, n_embd, T2, post->nb[1], T2 * post->nb[1]));
+                ggml_tensor * q1 = ggml_cont(ctx0, ggml_view_2d(ctx0, post, n_embd, T2b, post->nb[1], T2 * post->nb[1]));
                 appl_ffn_pend f0 = appl_ffn_begin(q0, il, 0);
                 pend1 = appl_ffn_begin(q1, il, 1); res1 = r1; have_pend1 = true;
                 h[0] = finish(f0, r0, il);
@@ -535,7 +536,9 @@ bool llama_model_qwen35::graph::appl_halves_ok(int64_t n_tokens) const {
     static const bool on = rem5_getenv("REM5_HALVES") && atoi(rem5_getenv("REM5_HALVES")) != 0;
     const auto * mctx_h = static_cast<const llama_memory_hybrid_context *>(mctx);
     const auto * rc = mctx_h ? mctx_h->get_recr() : nullptr;
-    return on && n_tokens == 2 * 512 && ubatch.n_seqs == 1 && ubatch.equal_seqs() && (!loras || loras->empty()) &&
+    // REM5_HALVES_MIN: the smallest second half (an odd-sized batch of 512 + that or more rows also runs as halves)
+    static const int min_b = [] { const char * e = rem5_getenv("REM5_HALVES_MIN"); return e ? atoi(e) : 256; }();   // 768 rows +12%, 896 +19%; 705 and less no gain (11/30)
+    return on && n_tokens <= 2 * 512 && n_tokens >= 512 + std::max(1, min_b) && ubatch.n_seqs == 1 && ubatch.equal_seqs() && (!loras || loras->empty()) &&
            rc && (rc->is_tape() || cparams.n_rs_seq == 0);
 #else
     GGML_UNUSED(n_tokens);
@@ -549,7 +552,7 @@ llama_model_qwen35::graph::appl_ffn_pend llama_model_qwen35::graph::appl_ffn_beg
 #ifdef REM5_ANE_AVAILABLE
     const auto & L = model.layers[il];
     const int n_ff_l = (int) L.ffn_gate->ne[1];
-    const int C = appllama::ane_share_channels(n_ff_l, (int) cur->ne[1]);
+    const int C = appllama::ane_share_channels(n_ff_l, (int) cur->ne[1], true);
     if (C > 0 && !L.ffn_up_s && !L.ffn_gate_s && !L.ffn_down_s && cur->type == GGML_TYPE_F32) {
         std::vector<appllama::ffn_tensors> all;
         for (int i = 0; i < (int) hparams.n_layer(); i++) all.push_back({ model.layers[i].ffn_gate, model.layers[i].ffn_up, model.layers[i].ffn_down });
