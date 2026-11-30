@@ -6,6 +6,7 @@
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
 
+#include "rem5-env.h"
 #include <Foundation/Foundation.h>
 
 #include <Metal/Metal.h>
@@ -788,17 +789,17 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         // appllama: APPLLAMA_DUMP_PIPELINES=<dir> writes each pipeline this process compiles to <dir>/<name>.bin (a
         // binary archive with the GPU machine code, function constants applied), for the machine-code inventory
-        if (obj && getenv("APPLLAMA_DUMP_PIPELINES")) {
+        if (obj && rem5_getenv("REM5_DUMP_PIPELINES")) {
             MTLComputePipelineDescriptor * pd = [[MTLComputePipelineDescriptor alloc] init];
             pd.computeFunction = mtl_function;
             NSError * aerr = nil;
             id<MTLBinaryArchive> ar = [device newBinaryArchiveWithDescriptor:[[MTLBinaryArchiveDescriptor alloc] init] error:&aerr];
             if (ar && [ar addComputePipelineFunctionsWithDescriptor:pd error:&aerr]) {
                 NSString * safe = [[NSString stringWithUTF8String:name] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-                NSString * path = [NSString stringWithFormat:@"%s/%@.bin", getenv("APPLLAMA_DUMP_PIPELINES"), safe];
+                NSString * path = [NSString stringWithFormat:@"%s/%@.bin", rem5_getenv("REM5_DUMP_PIPELINES"), safe];
                 [ar serializeToURL:[NSURL fileURLWithPath:path] error:&aerr];
             }
-            if (aerr) GGML_LOG_WARN("appllama: pipeline dump of %s failed: %s\n", name, [[aerr description] UTF8String]);
+            if (aerr) GGML_LOG_WARN("rem5: pipeline dump of %s failed: %s\n", name, [[aerr description] UTF8String]);
             [pd release];
         }
 
@@ -1467,7 +1468,7 @@ struct ggml_metal_buffer_id ggml_metal_device_appl_repacked(ggml_metal_device_t 
                 cache[key] = buf;
                 [buf release];
                 total += (size_t) words*4;
-                if (getenv("APPLLAMA_REPACK_DEBUG")) GGML_LOG_INFO("appllama repack: %lld rows -> %.1f MiB (total %.1f MiB)\n",
+                if (rem5_getenv("REM5_REPACK_DEBUG")) GGML_LOG_INFO("rem5 repack: %lld rows -> %.1f MiB (total %.1f MiB)\n",
                         (long long) rows, words*4/1048576.0, total/1048576.0);
             } else {
                 if (buf != nil) [buf release];
@@ -1487,7 +1488,7 @@ struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev,
     dispatch_once(&once, ^{
         ring = [dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModePrivate];
         ring_size = ring ? size : 0;
-        if (getenv("APPLLAMA_REPACK_DEBUG")) GGML_LOG_INFO("appllama i8 cache: %.0f MiB\n", size/1048576.0);
+        if (rem5_getenv("REM5_REPACK_DEBUG")) GGML_LOG_INFO("rem5 i8 cache: %.0f MiB\n", size/1048576.0);
     });
     struct ggml_metal_buffer_id res = { ring_size >= size ? (void *) ring : nil, 0 };
     return res;
@@ -2547,7 +2548,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (tensor->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(tensor->data)) {
-        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "appllama T32: partial write of a converted weight");
+        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "rem5 T32: partial write of a converted weight");
         appl_t32_init();
         [g_appl_t32_lock lock];
         [g_appl_t32 removeObject:[NSValue valueWithPointer:tensor->data]];

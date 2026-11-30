@@ -1,7 +1,8 @@
+#include "rem5-env.h"
 #include "models.h"
 #include "../llama-memory-hybrid.h"
-#ifdef APPLLAMA_ANE_AVAILABLE
-#include "../appllama-ane-graph.h"
+#ifdef REM5_ANE_AVAILABLE
+#include "../rem5-ane-graph.h"
 #endif
 #include "llama-memory-recurrent.h"
 
@@ -530,8 +531,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 // appllama halves
 
 bool llama_model_qwen35::graph::appl_halves_ok(int64_t n_tokens) const {
-#ifdef APPLLAMA_ANE_AVAILABLE
-    static const bool on = getenv("APPLLAMA_HALVES") && atoi(getenv("APPLLAMA_HALVES")) != 0;
+#ifdef REM5_ANE_AVAILABLE
+    static const bool on = rem5_getenv("REM5_HALVES") && atoi(rem5_getenv("REM5_HALVES")) != 0;
     const auto * mctx_h = static_cast<const llama_memory_hybrid_context *>(mctx);
     const auto * rc = mctx_h ? mctx_h->get_recr() : nullptr;
     return on && n_tokens == 2 * 512 && ubatch.n_seqs == 1 && ubatch.equal_seqs() && (!loras || loras->empty()) &&
@@ -545,7 +546,7 @@ bool llama_model_qwen35::graph::appl_halves_ok(int64_t n_tokens) const {
 llama_model_qwen35::graph::appl_ffn_pend llama_model_qwen35::graph::appl_ffn_begin(ggml_tensor * cur, int il, int slot) {
     appl_ffn_pend p;
     p.rows = cur->ne[1];
-#ifdef APPLLAMA_ANE_AVAILABLE
+#ifdef REM5_ANE_AVAILABLE
     const auto & L = model.layers[il];
     const int n_ff_l = (int) L.ffn_gate->ne[1];
     const int C = appllama::ane_share_channels(n_ff_l, (int) cur->ne[1]);
@@ -578,7 +579,7 @@ llama_model_qwen35::graph::appl_ffn_pend llama_model_qwen35::graph::appl_ffn_beg
 
 ggml_tensor * llama_model_qwen35::graph::appl_ffn_end(const appl_ffn_pend & p) {
     if (p.out) return p.out;
-#ifdef APPLLAMA_ANE_AVAILABLE
+#ifdef REM5_ANE_AVAILABLE
     ggml_tensor * joined = appllama::ane_join(ctx0, p.started, (int) n_embd, (int) p.rows, (appllama::layer_ud *) p.ud);
     return ggml_add(ctx0, p.dg, joined);
 #else
@@ -675,7 +676,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
     // Qwen3.5 does not use MoE FFN
     GGML_ASSERT(model.layers[il].ffn_gate_inp == nullptr);
 
-#ifdef APPLLAMA_ANE_AVAILABLE
+#ifdef REM5_ANE_AVAILABLE
     // appllama (M5): in prompt reading, the last intermediate channels go to the Neural Engine (started before the
     // GPU's share, joined after it) and the GPU runs the rest - the two run at the same time.
     {

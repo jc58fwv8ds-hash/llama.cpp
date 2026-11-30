@@ -1,3 +1,4 @@
+#include "rem5-env.h"
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
@@ -34,7 +35,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     used = 0;
 
     this->n_rs_seq = n_rs_seq;
-    this->tape = n_rs_seq > 0 && getenv("APPLLAMA_RS_TAPE") && atoi(getenv("APPLLAMA_RS_TAPE")) != 0;
+    this->tape = n_rs_seq > 0 && rem5_getenv("REM5_RS_TAPE") && atoi(rem5_getenv("REM5_RS_TAPE")) != 0;
     rs_idx.assign(n_seq_max, 0);
     tape_r.assign(n_seq_max, 0);
 

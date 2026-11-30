@@ -74,15 +74,15 @@ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
 # appllama (M5): Neural Engine FFN slice
 if (APPLE)
-    target_sources(llama PRIVATE appllama-ane.mm appllama-ane-graph.cpp)
-    set_source_files_properties(appllama-ane.mm appllama-ane-graph.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-    set_source_files_properties(appllama-ane.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_sources(llama PRIVATE rem5-ane.mm rem5-ane-graph.cpp)
+    set_source_files_properties(rem5-ane.mm rem5-ane-graph.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    set_source_files_properties(rem5-ane.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(llama PRIVATE "-framework Foundation" "-framework IOSurface")
-    target_compile_definitions(llama PRIVATE APPLLAMA_ANE_AVAILABLE=1)
+    target_compile_definitions(llama PRIVATE REM5_ANE_AVAILABLE=1)
     if (TARGET ggml-metal)
         # the GPU-driven start/join registers a custom-op hook in ggml-metal
         target_link_libraries(llama PRIVATE ggml-metal "-framework Metal")
-        target_compile_definitions(llama PRIVATE APPLLAMA_ANE_METAL=1)
+        target_compile_definitions(llama PRIVATE REM5_ANE_METAL=1)
     endif()
 endif()
 

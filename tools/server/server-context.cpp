@@ -1,3 +1,4 @@
+#include "rem5-env.h"
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -48,7 +49,7 @@
 // appllama (APPLLAMA_FWD_LOG=<file>): one line per target forward, draft and acceptance, for the per-row-count time
 // breakdown of real requests (directive #4): "fwd <rows> <ms> <out>", "draft <ms>", "acc <rows> <accepted>"
 static FILE * appl_fwd_log() {
-    static FILE * f = [] { const char * e = getenv("APPLLAMA_FWD_LOG"); return e ? fopen(e, "a") : (FILE *) nullptr; }();
+    static FILE * f = [] { const char * e = rem5_getenv("REM5_FWD_LOG"); return e ? fopen(e, "a") : (FILE *) nullptr; }();
     return f;
 }
 
@@ -4724,7 +4725,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         // appllama (APPLLAMA_SPEC_TIMING=1): target decode time vs the CPU gap since the previous decode ended
-        static const bool appl_t = getenv("APPLLAMA_SPEC_TIMING") != nullptr;
+        static const bool appl_t = rem5_getenv("REM5_SPEC_TIMING") != nullptr;
         static int64_t appl_prev_end = 0, appl_n = 0; static double appl_dec = 0, appl_gap = 0;
         const int64_t appl_t0 = ggml_time_us();
         queue_tasks.yield_to_queue([&]() {
@@ -4740,7 +4741,7 @@ private:
             const int64_t t1 = ggml_time_us();
             if (appl_prev_end) { appl_gap += (appl_t0 - appl_prev_end) / 1000.0; appl_dec += (t1 - appl_t0) / 1000.0; appl_n++; }
             appl_prev_end = t1;
-            if (appl_n && appl_n % 50 == 0) SRV_INF("appllama cycle: target decode %.2f ms, gap before it %.2f ms (n=%lld, batch %d)\n",
+            if (appl_n && appl_n % 50 == 0) SRV_INF("rem5 cycle: target decode %.2f ms, gap before it %.2f ms (n=%lld, batch %d)\n",
                     appl_dec / appl_n, appl_gap / appl_n, (long long) appl_n, (int) batch.view.size());
         } else if (appl_t) {
             appl_prev_end = 0;
@@ -5001,13 +5002,13 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    static const bool appl_t = getenv("APPLLAMA_SPEC_TIMING") != nullptr;
+                    static const bool appl_t = rem5_getenv("REM5_SPEC_TIMING") != nullptr;
                     static double appl_ms = 0; static int64_t appl_n = 0, appl_rows = 0;
                     const int64_t t0 = ggml_time_us();
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                     if (appl_t) {
                         appl_ms += (ggml_time_us() - t0) / 1000.0; appl_n++; appl_rows += (int64_t) spec_i_batch.size();
-                        if (appl_n % 50 == 0) SRV_INF("appllama accept: %.2f ms a cycle (%.1f rows)\n", appl_ms / appl_n, (double) appl_rows / appl_n);
+                        if (appl_n % 50 == 0) SRV_INF("rem5 accept: %.2f ms a cycle (%.1f rows)\n", appl_ms / appl_n, (double) appl_rows / appl_n);
                     }
                 }
 

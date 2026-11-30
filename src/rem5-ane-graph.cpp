@@ -1,12 +1,13 @@
 // appllama (M5): graph side of the Neural Engine FFN slice - which channels it takes, the int8 weights of its slice
 // (dequantized from the model's tensors once), and the custom ops that start it before the GPU's share and join it after.
-#include "appllama-ane-graph.h"
-#include "appllama-ane.h"
+#include "rem5-env.h"
+#include "rem5-ane-graph.h"
+#include "rem5-ane.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
-#ifdef APPLLAMA_ANE_METAL
+#ifdef REM5_ANE_METAL
 #include "ggml-metal.h"
 #endif
 
@@ -21,8 +22,8 @@
 namespace appllama {
 
 int ane_share_channels(int n_ff, int n_tokens) {
-    static const double share = [] { const char * e = getenv("APPLLAMA_ANE"); return e ? atof(e) : 0.0; }();
-    static const int min_rows = [] { const char * e = getenv("APPLLAMA_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
+    static const double share = [] { const char * e = rem5_getenv("REM5_ANE"); return e ? atof(e) : 0.0; }();
+    static const int min_rows = [] { const char * e = rem5_getenv("REM5_ANE_MIN_ROWS"); return e ? atoi(e) : 256; }();
     if (share <= 0.0 || n_tokens < min_rows || n_tokens > 1024) return 0;
     if (ane_ffn_const_rows() > 0 && n_tokens != ane_ffn_const_rows()) return 0;
     const double f = share >= 1.0 ? 1.0 / 3.0 : share;     // APPLLAMA_ANE=1 means the default third
@@ -53,7 +54,7 @@ struct model_ane { ane_ffn * a = nullptr; bool tried = false; std::vector<layer_
 static std::mutex g_mu;
 static std::map<const void *, model_ane> g_models;
 
-#ifdef APPLLAMA_ANE_METAL
+#ifdef REM5_ANE_METAL
 static bool metal_hook(const ggml_tensor * node, struct ggml_metal_encoder * enc, void * src_buf, size_t src_offs, void * dst_buf, size_t dst_offs);
 #endif
 
@@ -68,14 +69,14 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
     }
     m.tried = true;
     ane_ffn * a = ane_ffn_create(n_embd, n_ff, C, n_layer);
-    if (!a) { fprintf(stderr, "appllama ANE: the Neural Engine client is unavailable; the GPU runs the FFN alone\n"); return nullptr; }
+    if (!a) { fprintf(stderr, "rem5 ANE: the Neural Engine client is unavailable; the GPU runs the FFN alone\n"); return nullptr; }
     const int g0 = n_ff - C;
     std::vector<float> gate((size_t) C * n_embd), up((size_t) C * n_embd), down((size_t) n_embd * C);
     for (int il = 0; il < n_layer; il++) {
         const ffn_tensors & t = layers[il];
         if (!t.gate || !t.up || !t.down || !t.gate->data || !t.up->data || !t.down->data ||
             !t.gate->buffer || !t.up->buffer || !t.down->buffer) {   // not loaded (e.g. an MTP layer)
-            if (getenv("APPLLAMA_ANE_DEBUG")) fprintf(stderr, "appllama ANE: layer %d skipped (gate %p data %p buffer %p)\n", il, (void *) t.gate, t.gate ? t.gate->data : nullptr, t.gate ? (void *) t.gate->buffer : nullptr);
+            if (rem5_getenv("REM5_ANE_DEBUG")) fprintf(stderr, "rem5 ANE: layer %d skipped (gate %p data %p buffer %p)\n", il, (void *) t.gate, t.gate ? t.gate->data : nullptr, t.gate ? (void *) t.gate->buffer : nullptr);
             continue;
         }
         dequant_rows(t.gate, g0, C, 0, n_embd, gate.data());
@@ -84,12 +85,12 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
         ane_ffn_set_layer(a, il, gate.data(), up.data(), down.data());
     }
     if (!ane_ffn_ready(a)) {
-        fprintf(stderr, "appllama ANE: programs did not load; the GPU runs the FFN alone\n");
+        fprintf(stderr, "rem5 ANE: programs did not load; the GPU runs the FFN alone\n");
         ane_ffn_free(a);
         return nullptr;
     }
-    fprintf(stderr, "appllama ANE: FFN channels %d..%d of %d on the Neural Engine, %d layers\n", g0, n_ff, n_ff, n_layer);
-#ifdef APPLLAMA_ANE_METAL
+    fprintf(stderr, "rem5 ANE: FFN channels %d..%d of %d on the Neural Engine, %d layers\n", g0, n_ff, n_ff, n_layer);
+#ifdef REM5_ANE_METAL
     if (ane_ffn_metal_init(a)) ggml_metal_appl_set_custom_hook(metal_hook);
 #endif
     m.a = a;
@@ -120,12 +121,12 @@ static void join_cb(ggml_tensor * dst, int ith, int nth, void * ud) {
     if (ith != 0) return;
     auto * u = (layer_ud *) ud;
     if (!ane_ffn_join(u->a, u->il, (float *) dst->data, (int) dst->ne[1], (int64_t) (dst->nb[1] / sizeof(float)))) {
-        fprintf(stderr, "appllama ANE: layer %d slice failed; its share is missing from this batch\n", u->il);
-        GGML_ABORT("appllama ANE slice failed");
+        fprintf(stderr, "rem5 ANE: layer %d slice failed; its share is missing from this batch\n", u->il);
+        GGML_ABORT("rem5 ANE slice failed");
     }
 }
 
-#ifdef APPLLAMA_ANE_METAL
+#ifdef REM5_ANE_METAL
 // the layout ggml_custom_4d keeps in op_params (ggml-impl.h, struct ggml_custom_op_params)
 struct custom_params { ggml_custom_op_t fun; int n_tasks; void * userdata; };
 

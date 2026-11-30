@@ -1,5 +1,5 @@
 // appllama: one quantized matmul on Metal vs the CPU backend (NMSE), at sizes that reach the int8 path.
-// usage: appllama-mmcheck TYPE M N K
+// usage: rem5-mmcheck TYPE M N K
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"

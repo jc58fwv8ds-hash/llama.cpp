@@ -1,3 +1,4 @@
+#include "rem5-env.h"
 #include "speculative.h"
 
 #include "common.h"
@@ -984,12 +985,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
 // appllama: drafter timing (APPLLAMA_SPEC_TIMING=1): milliseconds per kind of drafter call, printed every 50 drafts
 namespace appl_spec_timing {
-static bool on() { static const bool v = getenv("APPLLAMA_SPEC_TIMING") != nullptr; return v; }
+static bool on() { static const bool v = rem5_getenv("REM5_SPEC_TIMING") != nullptr; return v; }
 static double ms[3]; static int64_t n[3];
 static void add(int k, int64_t t0) {
     ms[k] += (ggml_time_us() - t0) / 1000.0; n[k]++;
     if (k == 1 && n[1] % 50 == 0) {
-        LOG_INF("appllama spec timing: inject %.2f ms x %lld, draft %.2f ms x %lld, walk %.2f ms\n",
+        LOG_INF("rem5 spec timing: inject %.2f ms x %lld, draft %.2f ms x %lld, walk %.2f ms\n",
                 n[0] ? ms[0] / n[0] : 0.0, (long long) n[0], ms[1] / n[1], (long long) n[1], n[2] ? ms[2] / n[2] : 0.0);
     }
 }
@@ -1426,7 +1427,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // appllama: APPLLAMA_SPEC_LATTICE=FILE appends each draft's lattice (position, then per block row the
                 // top-k token ids and the top_k x top_k transition scores) for offline tree estimates
-                static FILE * appl_lat = [] { const char * e = getenv("APPLLAMA_SPEC_LATTICE"); return e ? fopen(e, "ab") : (FILE *) nullptr; }();
+                static FILE * appl_lat = [] { const char * e = rem5_getenv("REM5_SPEC_LATTICE"); return e ? fopen(e, "ab") : (FILE *) nullptr; }();
                 if (appl_lat && is_dflash2) {
                     const int32_t tk = selector_top_k, nb = n_block_tokens, p0 = (int32_t) dp.pos0, last = dp.id_last;
                     fwrite(&p0, 4, 1, appl_lat); fwrite(&last, 4, 1, appl_lat); fwrite(&nb, 4, 1, appl_lat); fwrite(&tk, 4, 1, appl_lat);
@@ -1610,7 +1611,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         , params(params.draft)
     {
         // appllama: APPLLAMA_MTP_VOCAB=FILE (int32 token ids) restricts the drafter's head to those tokens
-        if (const char * vf = getenv("APPLLAMA_MTP_VOCAB")) {
+        if (const char * vf = rem5_getenv("REM5_MTP_VOCAB")) {
             FILE * f = fopen(vf, "rb");
             if (f) {
                 std::vector<int32_t> ids;
@@ -1618,7 +1619,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 while (fread(&id, 4, 1, f) == 1) ids.push_back(id);
                 fclose(f);
                 llama_model * m = const_cast<llama_model *>(llama_get_model(this->params.ctx_dft));
-                if (!llama_model_appl_mtp_vocab(m, ids.data(), (int32_t) ids.size())) LOG_WRN("appllama: MTP vocabulary not applied\n");
+                if (!llama_model_appl_mtp_vocab(m, ids.data(), (int32_t) ids.size())) LOG_WRN("rem5: MTP vocabulary not applied\n");
             }
         }
 
@@ -1684,7 +1685,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // appllama: APPLLAMA_MTP_NMAX caps the MTP drafts on their own, so a lookup drafter before them can draft long
         // (--spec-draft-n-max) while MTP stays at the length that pays for its sequential steps
-        if (const char * e = getenv("APPLLAMA_MTP_NMAX")) this->params.n_max = std::min(this->params.n_max, atoi(e));
+        if (const char * e = rem5_getenv("REM5_MTP_NMAX")) this->params.n_max = std::min(this->params.n_max, atoi(e));
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
@@ -2151,7 +2152,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
             // appllama (APPLLAMA_NGRAM_LONGEST, default on): the longest matching suffix first (16, 12, 8, 6, 4, 3 tokens,
             // down to the configured size), as suffix decoding does - a longer match predicts its continuation better
-            static const bool longest = !getenv("APPLLAMA_NGRAM_LONGEST") || atoi(getenv("APPLLAMA_NGRAM_LONGEST")) != 0;
+            static const bool longest = !rem5_getenv("REM5_NGRAM_LONGEST") || atoi(rem5_getenv("REM5_NGRAM_LONGEST")) != 0;
             if (longest) {
                 dp.result->clear();
                 for (int n : { 16, 12, 8, 6, 4, 3 }) {
@@ -2164,7 +2165,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             } else {
                 *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
             }
-            static const bool adapt = getenv("APPLLAMA_NGRAM_ADAPT") && atoi(getenv("APPLLAMA_NGRAM_ADAPT")) != 0;   // off: 47.7 vs 45.2 tok/s on the set
+            static const bool adapt = rem5_getenv("REM5_NGRAM_ADAPT") && atoi(rem5_getenv("REM5_NGRAM_ADAPT")) != 0;   // off: 47.7 vs 45.2 tok/s on the set
             if (adapt && !dp.result->empty()) {
                 if (ema.size() < n_seq) ema.assign(n_seq, 12.0);
                 const double a = ema[seq_id];

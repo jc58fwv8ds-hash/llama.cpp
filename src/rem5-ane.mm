@@ -1,6 +1,7 @@
 // appllama (M5): Neural Engine FFN slice. Own implementation through the private AppleNeuralEngine client (the service
 // behind Core ML); splash's runtime/ane was read for the client's interface only.
-#include "appllama-ane.h"
+#include "rem5-env.h"
+#include "rem5-ane.h"
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -38,12 +39,12 @@
 
 namespace appllama {
 #define GGML_UNUSED_APPL(x) (void)(x)
-#define GGML_ASSERT_APPL(x) do { if (!(x)) { fprintf(stderr, "appllama ANE: %s failed\n", #x); abort(); } } while (0)
+#define GGML_ASSERT_APPL(x) do { if (!(x)) { fprintf(stderr, "rem5 ANE: %s failed\n", #x); abort(); } } while (0)
 
 static const unsigned kQos = 25;
 static const int kBuckets[] = { 256, 512, 1024 };
 // const mode: the one row count programs are built for - a batch, or half of one when its halves interleave
-static int const_rows_now() { static const int v = getenv("APPLLAMA_HALVES") && atoi(getenv("APPLLAMA_HALVES")) ? 512 : 1024; return v; }
+static int const_rows_now() { static const int v = rem5_getenv("REM5_HALVES") && atoi(rem5_getenv("REM5_HALVES")) ? 512 : 1024; return v; }
 #define kConstRows (const_rows_now())
 
 struct surf {
@@ -81,7 +82,7 @@ struct layer_w { surf wg, wu, wd, sg, su, sd; bool set = false; std::string blob
 // scale, constexpr_blockwise_shift_scale) instead of inputs. With the weights as inputs the Neural Engine re-read
 // them for every tile of rows (time proportional to their bytes: fp16 weights took twice as long); as constants the
 // compiler keeps them on the fixed side. Measured on M5 (5120 x 5632, 1024 rows): 23.7 -> 15.1 ms, 7.5 -> 11.7 TFLOPS.
-static bool const_mode() { static const bool v = !getenv("APPLLAMA_ANE_CONST") || atoi(getenv("APPLLAMA_ANE_CONST")) != 0; return v; }
+static bool const_mode() { static const bool v = !rem5_getenv("REM5_ANE_CONST") || atoi(rem5_getenv("REM5_ANE_CONST")) != 0; return v; }
 
 // MIL weight blob file: a 64-byte header (count, version 2), then per blob a 64-byte record (0xDEADBEEF, type, size,
 // data offset) and its data, each record 64-byte aligned. Types: 1 fp16, 4 int8.
@@ -189,7 +190,7 @@ static bool build_program(ane_ffn * a, program & pr, int rows) {
     const std::string mil = "program(1.3)\n{\n    func main<ios18>(" + P + ") {\n" + B + "    } -> (y);\n}\n";
 
     NSString * dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"appllama-ane-ffn-%u-%u-%d-%zx", H, C, rows, std::hash<std::string>{}(mil)]];
+        [NSString stringWithFormat:@"rem5-ane-ffn-%u-%u-%d-%zx", H, C, rows, std::hash<std::string>{}(mil)]];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     [[NSData dataWithBytes:mil.data() length:mil.size()] writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
     std::vector<uint8_t> blob(128, 0); uint32_t ver = 2; memcpy(blob.data() + 4, &ver, 4);
@@ -199,7 +200,7 @@ static bool build_program(ane_ffn * a, program & pr, int rows) {
     NSError * err = nil;
     if (!model || ![a->client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"} qos:kQos error:&err] ||
         ![a->client loadModel:model options:@{} qos:kQos error:&err]) {
-        fprintf(stderr, "appllama ANE: program for %d rows failed: %s\n", rows, err ? err.description.UTF8String : "no model");
+        fprintf(stderr, "rem5 ANE: program for %d rows failed: %s\n", rows, err ? err.description.UTF8String : "no model");
         return false;
     }
     NSDictionary * desc = [model modelAttributes][@"ANEFModelDescription"];
@@ -229,7 +230,7 @@ ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer) {
         // the queue that starts each Neural Engine evaluation: an unspecified QoS can land on an efficiency core and
         // delay every start (APPLLAMA_ANE_QOS: 0 default, 1 user-initiated, 2 user-interactive)
         {
-            const int q = getenv("APPLLAMA_ANE_QOS") ? atoi(getenv("APPLLAMA_ANE_QOS")) : 2;
+            const int q = rem5_getenv("REM5_ANE_QOS") ? atoi(rem5_getenv("REM5_ANE_QOS")) : 2;
             dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
             if (q == 1) attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
             if (q == 2) attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
@@ -341,7 +342,7 @@ static id build_const_program(ane_ffn * a, int il, int rows, program & pr) {
     NSError * err = nil;
     if (!model || ![a->client compileModel:model options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"} qos:kQos error:&err] ||
         ![a->client loadModel:model options:@{} qos:kQos error:&err]) {
-        fprintf(stderr, "appllama ANE: const program (layer %d, %d rows) failed: %s\n", il, rows, err ? err.description.UTF8String : "no model");
+        fprintf(stderr, "rem5 ANE: const program (layer %d, %d rows) failed: %s\n", il, rows, err ? err.description.UTF8String : "no model");
         return nil;
     }
     NSDictionary * desc = [model modelAttributes][@"ANEFModelDescription"];
@@ -385,7 +386,7 @@ static bool ready_const(ane_ffn * m) {
             }
         }
         size_t nprog = 0; for (const auto & b : m->cmodels) for (id x : b) nprog += x != nil;
-        fprintf(stderr, "appllama ANE: %zu const programs (%d rows) ready in %.1f s\n", nprog, kConstRows,
+        fprintf(stderr, "rem5 ANE: %zu const programs (%d rows) ready in %.1f s\n", nprog, kConstRows,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return m->ok;
@@ -462,7 +463,7 @@ void ane_ffn_start(ane_ffn * a, int il, const float * x, int rows, int64_t x_row
         const BOOL ok = [client evaluateWithModel:model options:@{} request:req qos:kQos error:&err];
         a->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         a->evals++;
-        if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "appllama ANE: evaluate failed: %s\n", err.description.UTF8String); }
+        if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "rem5 ANE: evaluate failed: %s\n", err.description.UTF8String); }
         dispatch_semaphore_signal(a->done);
     });
 }
@@ -485,10 +486,10 @@ bool ane_ffn_join(ane_ffn * a, int il, float * y, int rows, int64_t y_row_stride
     IOSurfaceUnlock(a->y.s, kIOSurfaceLockReadOnly, nil);
     a->ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - to).count();
     static bool reg = false;
-    if (!reg && getenv("APPLLAMA_ANE_DEBUG")) {
+    if (!reg && rem5_getenv("REM5_ANE_DEBUG")) {
         reg = true;
         static ane_ffn * self = a;
-        atexit([] { fprintf(stderr, "appllama ANE: %lld evals, ANE %.0f ms, x in %.0f ms, wait %.0f ms, y out %.0f ms\n",
+        atexit([] { fprintf(stderr, "rem5 ANE: %lld evals, ANE %.0f ms, x in %.0f ms, wait %.0f ms, y out %.0f ms\n",
                             (long long) self->evals, self->ms, self->ms_in, self->ms_wait, self->ms_out); });
     }
     return true;
@@ -521,7 +522,7 @@ static bool metal_objects(ane_ffn * a, id<MTLDevice> dev) {
                                        options:MTLResourceStorageModeShared deallocator:nil];
         NSError * err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kConvSrc options:nil error:&err];
-        if (!a->xb || !a->yb || !lib) { fprintf(stderr, "appllama ANE: GPU path unavailable (%s)\n", err ? err.description.UTF8String : "buffers"); a->ok = false; return false; }
+        if (!a->xb || !a->yb || !lib) { fprintf(stderr, "rem5 ANE: GPU path unavailable (%s)\n", err ? err.description.UTF8String : "buffers"); a->ok = false; return false; }
         a->p_in  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"f32_to_f16"] error:&err];
         a->p_out = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"f16_to_f32"] error:&err];
         const size_t n = a->layers.size();
@@ -534,14 +535,14 @@ static bool metal_objects(ane_ffn * a, id<MTLDevice> dev) {
 
 bool ane_ffn_metal_init(ane_ffn * a) {
     if (!a) return false;
-    if (getenv("APPLLAMA_ANE_DEBUG")) {
+    if (rem5_getenv("REM5_ANE_DEBUG")) {
         static ane_ffn * self = a;
-        atexit([] { fprintf(stderr, "appllama ANE (GPU-driven): %lld evals, ANE %.0f ms (%.2f ms each)\n",
+        atexit([] { fprintf(stderr, "rem5 ANE (GPU-driven): %lld evals, ANE %.0f ms (%.2f ms each)\n",
                             (long long) self->evals, self->ms, self->evals ? self->ms / self->evals : 0.0); });
     }
-    if (getenv("APPLLAMA_ANE_GPU") && atoi(getenv("APPLLAMA_ANE_GPU")) == 0) return false;
+    if (rem5_getenv("REM5_ANE_GPU") && atoi(rem5_getenv("REM5_ANE_GPU")) == 0) return false;
     a->metal = true;
-    fprintf(stderr, "appllama ANE: GPU-driven start/join (shared events, no CPU sync)\n");
+    fprintf(stderr, "rem5 ANE: GPU-driven start/join (shared events, no CPU sync)\n");
     return true;
 }
 
@@ -567,10 +568,10 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
     const uint64_t v = ++a->n_start[il];
     id<MTLSharedEvent> es = a->ev_start[il], ed = a->ev_done[il];
     // APPLLAMA_ANE_SAMELAYER=N (timing diagnosis only, wrong output): every layer evaluates layer N's weights
-    static const int same = getenv("APPLLAMA_ANE_SAMELAYER") ? atoi(getenv("APPLLAMA_ANE_SAMELAYER")) : -1;
+    static const int same = rem5_getenv("REM5_ANE_SAMELAYER") ? atoi(rem5_getenv("REM5_ANE_SAMELAYER")) : -1;
     const int bk = bucket_of(rows), lk = same >= 0 ? same : il;
     id model = const_mode() ? a->cmodels[bk][lk] : a->progs[bk].model; id req = (slot ? a->requests2 : a->requests)[bk][lk]; id client = a->client;
-    static const bool trace = getenv("APPLLAMA_ANE_TRACE") != nullptr;
+    static const bool trace = rem5_getenv("REM5_ANE_TRACE") != nullptr;
     if (trace) fprintf(stderr, "ane start encode il=%d v=%llu rows=%d\n", il, (unsigned long long) v, rows);
     [es notifyListener:a->listener atValue:v block:^(id<MTLSharedEvent> e, uint64_t value) {
         (void) e; (void) value;
@@ -580,7 +581,7 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
         const BOOL ok = [client evaluateWithModel:model options:@{} request:req qos:kQos error:&err];
         a->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         a->evals++;
-        if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "appllama ANE: evaluate failed: %s\n", err.description.UTF8String); }
+        if (!ok) { a->failures++; a->ok = false; fprintf(stderr, "rem5 ANE: evaluate failed: %s\n", err.description.UTF8String); }
         ed.signaledValue = v;   // also on failure, so the GPU does not wait forever (the run aborts on a->ok)
     }];
     event(enc_obj_holder, (__bridge void *) es, v, false);
@@ -589,7 +590,7 @@ void ane_ffn_metal_start(ane_ffn * a, int il, int slot, void * enc_obj_holder, v
 void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * enc_obj_holder, void * dst_buf, size_t dst_offs, int rows, int64_t dst_row_bytes,
                         void (*event)(void *, void *, uint64_t, bool), void * (*obj)(void *)) {
     const uint64_t v = ++a->n_join[il];
-    if (getenv("APPLLAMA_ANE_TRACE")) fprintf(stderr, "ane join encode il=%d v=%llu\n", il, (unsigned long long) v);
+    if (rem5_getenv("REM5_ANE_TRACE")) fprintf(stderr, "ane join encode il=%d v=%llu\n", il, (unsigned long long) v);
     event(enc_obj_holder, (__bridge void *) a->ev_done[il], v, true);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
     encode_conv(enc, a->p_out, slot ? a->yb2 : a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);

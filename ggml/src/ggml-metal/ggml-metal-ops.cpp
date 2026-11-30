@@ -1,3 +1,4 @@
+#include "rem5-env.h"
 #include <string>
 #include <unordered_map>
 #include <mutex>
@@ -2159,7 +2160,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     };
 
     // appllama: the staged scan for prompt reading (S_v 128, scalar gate, no snapshots); APPLLAMA_GDN=0 keeps the original
-    static const bool appl_gdn = [] { const char * e = getenv("APPLLAMA_GDN"); return !e || strcmp(e, "0") != 0; }();
+    static const bool appl_gdn = [] { const char * e = rem5_getenv("REM5_GDN"); return !e || strcmp(e, "0") != 0; }();
     const bool use_appl = appl_gdn && op->src[2]->ne[0] == 128 && op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 &&
         op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[2] >= 16;
     if (use_appl) {
@@ -2757,7 +2758,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
 
 // appllama (M5) int8 path: quantized weights x F32 activations in prompt reading
 static bool appl_i8_enabled() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_MM_I8"); return e && strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = rem5_getenv("REM5_MM_I8"); return e && strcmp(e, "0") != 0; }();
     return on;
 }
 
@@ -2775,12 +2776,12 @@ static bool appl_i8_type(ggml_type t) {
 // the weight decoded once per batch into an int8 scratch (kernel_appl_quant_w + kernel_appl_mul_mm_i8d);
 // APPLLAMA_I8_DIRECT=0: decode in each tile (kernel_appl_mul_mm_i8)
 static bool appl_i8_direct() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_I8_DIRECT"); return !e || strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = rem5_getenv("REM5_I8_DIRECT"); return !e || strcmp(e, "0") != 0; }();
     return on;
 }
 
 static int appl_i8_nseg(int64_t K) {
-    static const int want = [] { const char * e = getenv("APPLLAMA_I8_SEG"); return e ? atoi(e) : 4; }();   // 4: PPL +2.4% -> +0.6% for -5% (11/29)
+    static const int want = [] { const char * e = rem5_getenv("REM5_I8_SEG"); return e ? atoi(e) : 4; }();   // 4: PPL +2.4% -> +0.6% for -5% (11/29)
     int n = want > 0 ? want : 1;
     while (n > 1 && (K % (128*n) != 0)) n--;   // segments are whole K steps
     return n;
@@ -2791,7 +2792,7 @@ static bool appl_i8_applies(const ggml_tensor * op) {
     const ggml_tensor * a = op->src[0];
     const ggml_tensor * b = op->src[1];
     if (!a || !b) return false;
-    static const char * only = getenv("APPLLAMA_I8_ONLY");   // diagnosis: weight-name substrings, comma separated
+    static const char * only = rem5_getenv("REM5_I8_ONLY");   // diagnosis: weight-name substrings, comma separated
     if (only && *only) {
         bool hit = false;
         std::string list(only);
@@ -2816,7 +2817,7 @@ static std::mutex g_appl_i8_mu;
 static std::unordered_map<const ggml_tensor *, appl_i8_slot> g_appl_i8_plan;
 
 static size_t appl_i8_cache_bytes() {
-    static const size_t v = [] { const char * e = getenv("APPLLAMA_I8_CACHE_MB"); return (size_t) (e ? atoi(e) : 768) << 20; }();
+    static const size_t v = [] { const char * e = rem5_getenv("REM5_I8_CACHE_MB"); return (size_t) (e ? atoi(e) : 768) << 20; }();
     return v;
 }
 
@@ -2876,7 +2877,7 @@ static bool appl_rp_applies(const ggml_tensor * op, bool has_tensor, bool sizing
 // default on (APPLLAMA_T32=0 off); it needs APPLLAMA_MM_I8=1, the prompt path that reads it. Adopted 11/30 on the
 // accuracy criteria: top-1 agreement and KL against kld_base equal to the f32 path, PPL unchanged
 static bool appl_t32_enabled() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_T32"); return !e || strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = rem5_getenv("REM5_T32"); return !e || strcmp(e, "0") != 0; }();
     return on && appl_i8_enabled() && appl_i8_direct();
 }
 
@@ -2898,19 +2899,19 @@ void ggml_metal_op_appl_t32_plan(ggml_metal_device_t dev, const ggml_cgraph * gf
         const ggml_tensor * op = gf->nodes[i];
         if (op->op != GGML_OP_MUL_MAT) continue;
         const ggml_tensor * w = appl_root(op->src[0]);
-        if (getenv("APPLLAMA_T32_DEBUG") && w->type == GGML_TYPE_IQ2_XXS) {
+        if (rem5_getenv("REM5_T32_DEBUG") && w->type == GGML_TYPE_IQ2_XXS) {
             static int shown = 0;
-            if (shown++ < 3) fprintf(stderr, "appllama T32: %s ne %lld %lld contig %d buffer %p usage %d owned %d\n", w->name,
+            if (shown++ < 3) fprintf(stderr, "rem5 T32: %s ne %lld %lld contig %d buffer %p usage %d owned %d\n", w->name,
                     (long long) w->ne[0], (long long) w->ne[1], ggml_is_contiguous(w), (void *) w->buffer,
                     w->buffer ? (int) ggml_backend_buffer_get_usage(w->buffer) : -1,
                     w->buffer ? (int) ggml_metal_buffer_appl_owned((ggml_metal_buffer_t) w->buffer->context) : -1);
         }
         if (!appl_t32_eligible(w) || ggml_metal_appl_t32_is(w->data)) continue;
         if (!ggml_metal_device_appl_t32_convert(dev, ggml_metal_get_buffer_id(w), w->data, w->ne[1], (int32_t) (w->ne[0]/256))) {
-            GGML_LOG_WARN("appllama T32: %s not converted\n", w->name);
+            GGML_LOG_WARN("rem5 T32: %s not converted\n", w->name);
         } else { n++; bytes += ggml_nbytes(w); }
     }
-    if (n > 0) fprintf(stderr, "appllama T32: %d iq2_xxs weights (%.2f GiB) rewritten in place in %.0f ms\n", n, bytes/1073741824.0, (ggml_time_us() - t0)/1000.0);
+    if (n > 0) fprintf(stderr, "rem5 T32: %d iq2_xxs weights (%.2f GiB) rewritten in place in %.0f ms\n", n, bytes/1073741824.0, (ggml_time_us() - t0)/1000.0);
 }
 
 static bool appl_t32_of(const ggml_tensor * op) {
@@ -2925,7 +2926,7 @@ static ggml_metal_buffer_id appl_t32_args(const ggml_tensor * op, ggml_metal_kar
     const size_t nb01 = w->nb[1];
     const size_t off  = (size_t) ((const char *) v->data - (const char *) w->data);
     const size_t row0 = off / nb01, boff = off % nb01;
-    GGML_ASSERT(v->nb[1] == nb01 && row0 % 32 == 0 && boff % 66 == 0 && v->ne[0] % 256 == 0 && "appllama T32: unsupported view");
+    GGML_ASSERT(v->nb[1] == nb01 && row0 % 32 == 0 && boff % 66 == 0 && v->ne[0] % 256 == 0 && "rem5 T32: unsupported view");
     a.K = (int32_t) v->ne[0]; a.M = (int32_t) v->ne[1]; a.N = (int32_t) op->src[1]->ne[1]; a.b0 = (int32_t) (boff/66);
     a.tile_bytes = 32*nb01; a.nb11 = op->src[1]->nb[1]; a.nb1 = op->nb[1];
     ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(w);
@@ -2947,7 +2948,7 @@ size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
 
 
 static bool appl_mv_ext() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_MV_EXT"); return !e || strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = rem5_getenv("REM5_MV_EXT"); return !e || strcmp(e, "0") != 0; }();
     return on;
 }
 
@@ -2967,18 +2968,18 @@ static bool appl_mv_ext_type(ggml_type t) {
 // dequantized once per 32-input step and multiplied with all tokens. APPLLAMA_MM16 = simdgroups per 32 rows (default
 // 4, splitting K), 0 = off; APPLLAMA_MM16_MIN = the fewest tokens (default 9: below, the few-row MMA kernels win).
 static int appl_mm16_nsg() {
-    static const int n = [] { const char * e = getenv("APPLLAMA_MM16"); return e ? atoi(e) : 4; }();
+    static const int n = [] { const char * e = rem5_getenv("REM5_MM16"); return e ? atoi(e) : 4; }();
     return n == 2 || n == 4 || n == 8 ? n : 0;
 }
 
 // iq2_xxs few-token products with the prefetching kernel (kernel_appl_pf16_iq2_xxs), from 3 tokens; APPLLAMA_PF16=0 off
 static bool appl_pf16() {
-    static const bool on = [] { const char * e = getenv("APPLLAMA_PF16"); return !e || strcmp(e, "0") != 0; }();
+    static const bool on = [] { const char * e = rem5_getenv("REM5_PF16"); return !e || strcmp(e, "0") != 0; }();
     return on;
 }
 
 static bool appl_mm16_applies(const ggml_tensor * op, bool has_tensor) {
-    static const int min_rows = [] { const char * e = getenv("APPLLAMA_MM16_MIN"); return e ? atoi(e) : 9; }();
+    static const int min_rows = [] { const char * e = rem5_getenv("REM5_MM16_MIN"); return e ? atoi(e) : 9; }();
     const ggml_tensor * a = op->src[0], * b = op->src[1];
     const int rmin = a->type == GGML_TYPE_IQ2_XXS && appl_pf16() ? 3 : min_rows;
     return has_tensor && appl_mm16_nsg() > 0 && (appl_mv_ext_type(a->type) || a->type == GGML_TYPE_Q8_0) &&
@@ -2996,7 +2997,7 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     const bool tab = op->src[0]->type == GGML_TYPE_IQ2_XXS;
     char name[128];
     // iq2_xxs: 64-input steps, lanes reading 2 consecutive chunks of 16 rows (16 tokens: 552 -> 451 us); APPLLAMA_MM16_WIDE=0 off
-    static const bool wide = [] { const char * e = getenv("APPLLAMA_MM16_WIDE"); return !e || strcmp(e, "0") != 0; }();
+    static const bool wide = [] { const char * e = rem5_getenv("REM5_MM16_WIDE"); return !e || strcmp(e, "0") != 0; }();
     // up to 64 tokens: NR blocks of 16 (17..64-token verification went to the 128-token prompt tiles: 498 ms at 17)
     const int64_t N = op->src[1]->ne[1];
     const int NR = N <= 16 ? 1 : N <= 32 ? 2 : 4;
@@ -3006,7 +3007,7 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     else if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_4_64_r%d", NR);
     else {
         // APPLLAMA_SG16MX (default on): the accumulator in registers, as kernel_appl_t32mx (no stack in the K loop)
-        static const bool sx = [] { const char * e = getenv("APPLLAMA_SG16MX"); return !e || strcmp(e, "0") != 0; }();
+        static const bool sx = [] { const char * e = rem5_getenv("REM5_SG16MX"); return !e || strcmp(e, "0") != 0; }();
         snprintf(name, sizeof(name), sx ? "kernel_appl_sx16_%s_4_r%d" : "kernel_appl_sg16_%s_4_r%d", ggml_type_name(op->src[0]->type), NR);
     }
     GGML_UNUSED(nsg);
@@ -3044,7 +3045,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_encoder_t enc = ctx->enc;
     char name[128];
     if (N <= 2) {
-        static const int nsg = [] { const char * e = getenv("APPLLAMA_T32_MV_NSG"); return e ? atoi(e) : 4; }();
+        static const int nsg = [] { const char * e = rem5_getenv("REM5_T32_MV_NSG"); return e ? atoi(e) : 4; }();
         snprintf(name, sizeof(name), "kernel_appl_t32mv_iq2_xxs_%d_%d", nsg, N);
         auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
         if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
@@ -3061,9 +3062,9 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     // 11/30 (not to be on by default): forwards -4..5%, but top-1 agreement vs kld_base at 32 tokens 99.902% (half) ->
     // 99.511% (all int8); ffn_down carries most of the mean KL (its input has outliers), the attention weights the
     // largest single KL; with attention kept half, one of 9 requests flipped a token and fell into a repetition loop
-    static const bool i8 = [] { const char * e = getenv("APPLLAMA_T32I8"); return e && strcmp(e, "0") != 0; }();
+    static const bool i8 = [] { const char * e = rem5_getenv("REM5_T32I8"); return e && strcmp(e, "0") != 0; }();
     // APPLLAMA_T32I8_SKIP: weight-name substrings kept on the half path (comma separated), e.g. "ffn_down"
-    static const std::string skip = [] { const char * e = getenv("APPLLAMA_T32I8_SKIP"); return std::string(e ? e : ""); }();
+    static const std::string skip = [] { const char * e = rem5_getenv("REM5_T32I8_SKIP"); return std::string(e ? e : ""); }();
     // up to 32 tokens: the 64-token kernel runs out of registers (126 + 240 bytes of stack) and loses 8% (33..64 stay half)
     bool i8_here = i8 && N <= 32;
     if (i8_here && !skip.empty()) {
@@ -3076,7 +3077,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
         }
     }
     if (i8_here) {
-        static const int nsg = [] { const char * e = getenv("APPLLAMA_T32I8_NSG"); return e ? atoi(e) : 4; }();
+        static const int nsg = [] { const char * e = rem5_getenv("REM5_T32I8_NSG"); return e ? atoi(e) : 4; }();
         const int NRI = N <= 16 ? 1 : N <= 32 ? 2 : 4;
         int32_t R = 16*NRI;
         ggml_metal_buffer_id bid_q = ggml_metal_get_buffer_id(op);
@@ -3112,7 +3113,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     if (!pc.pipeline) pc = ggml_metal_library_compile_pipeline(ctx->lib, "kernel_appl_act16", "kernel_appl_act16", nullptr);
     // APPLLAMA_T32MX (default on): the accumulator in registers (the cooperative tensor carried across the K loop was
     // spilled: 16 stack stores per step at 16 rows, seen in the machine code)
-    static const bool mx = [] { const char * e = getenv("APPLLAMA_T32MX"); return !e || strcmp(e, "0") != 0; }();
+    static const bool mx = [] { const char * e = rem5_getenv("REM5_T32MX"); return !e || strcmp(e, "0") != 0; }();
     snprintf(name, sizeof(name), mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
@@ -3140,7 +3141,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
 // per tile (2, 4, 8), default 0 = off: Saluki forwards of 1/2/8/16 tokens took 94/147/150/161 ms with it against
 // 80/111/140/185 without (2026-11-29), and the copy costs the model's size again.
 static int appl_rp_nsg() {
-    static const int n = [] { const char * e = getenv("APPLLAMA_REPACK"); return e ? atoi(e) : 0; }();
+    static const int n = [] { const char * e = rem5_getenv("REM5_REPACK"); return e ? atoi(e) : 0; }();
     return n == 2 || n == 4 || n == 8 ? n : 0;
 }
 
@@ -3215,7 +3216,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         if (b->ne[1] <= 64) {
             return appl_t32(ctx, op);
         }
-        GGML_ASSERT(appl_i8_applies(op) && "appllama T32: a converted weight needs the int8 prompt path");
+        GGML_ASSERT(appl_i8_applies(op) && "rem5 T32: a converted weight needs the int8 prompt path");
     }
 
     const bool appl_small = appl_mv_ext() && appl_mv_ext_type(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32 &&
@@ -3391,7 +3392,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             static int tile[4] = {0, 0, 0, 0};   // NRA, NRB, KS, NSG (APPLLAMA_I8D_TILE)
             if (tile[0] == 0) {
                 tile[0] = 64; tile[1] = 128; tile[2] = 128; tile[3] = 4;
-                if (const char * e = getenv("APPLLAMA_I8D_TILE")) sscanf(e, "%d,%d,%d,%d", &tile[0], &tile[1], &tile[2], &tile[3]);
+                if (const char * e = rem5_getenv("REM5_I8D_TILE")) sscanf(e, "%d,%d,%d,%d", &tile[0], &tile[1], &tile[2], &tile[3]);
             }
             char mname[96];
             snprintf(mname, sizeof(mname), "kernel_appl_mul_mm_i8d_%d_%d_%d_%d", tile[0], tile[1], tile[2], tile[3]);
@@ -3450,7 +3451,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         if (!p_mm.pipeline) p_mm = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 
         // row scales of the weight
-        static const bool skip_rs = getenv("APPLLAMA_I8_SKIP_RS") != nullptr;   // timing diagnosis only (wrong output)
+        static const bool skip_rs = rem5_getenv("REM5_I8_SKIP_RS") != nullptr;   // timing diagnosis only (wrong output)
         if (!skip_rs) {
         ggml_metal_encoder_set_pipeline(enc, p_rs);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3859,13 +3860,13 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor_impl(const ggml_tensor * op,
 
 // appllama: APPLLAMA_FA_TENSOR_OFF=1 forces the simdgroup kernel (A/B); APPLLAMA_FA_LOG=1 prints each decision once
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
-    static const bool off = getenv("APPLLAMA_FA_TENSOR_OFF") != nullptr;
-    static const bool log = getenv("APPLLAMA_FA_LOG") != nullptr;
+    static const bool off = rem5_getenv("REM5_FA_TENSOR_OFF") != nullptr;
+    static const bool log = rem5_getenv("REM5_FA_LOG") != nullptr;
     const bool r = !off && ggml_metal_op_flash_attn_ext_use_tensor_impl(op, has_tensor);
     if (log) {
         static int printed = 0;
         if (printed++ < 4) {
-            GGML_LOG_INFO("appllama FA: q[%lld,%lld,%lld] k[%lld,%lld,%lld] k type %s -> %s\n",
+            GGML_LOG_INFO("rem5 FA: q[%lld,%lld,%lld] k[%lld,%lld,%lld] k type %s -> %s\n",
                 (long long) op->src[0]->ne[0], (long long) op->src[0]->ne[1], (long long) op->src[0]->ne[2],
                 (long long) op->src[1]->ne[0], (long long) op->src[1]->ne[1], (long long) op->src[1]->ne[2],
                 ggml_type_name(op->src[1]->type), r ? "tensor (matrix units)" : "simdgroup");

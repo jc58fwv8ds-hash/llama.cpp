@@ -1,3 +1,4 @@
+#include "rem5-env.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -202,7 +203,7 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
-    if (const char * e = getenv("APPLLAMA_RS_SEQ")) {   // appllama: measurement only (llama-bench sets no rollback depth)
+    if (const char * e = rem5_getenv("REM5_RS_SEQ")) {   // appllama: measurement only (llama-bench sets no rollback depth)
         cparams.n_rs_seq = (uint32_t) atoi(e);
     }
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
