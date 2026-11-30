@@ -40,8 +40,17 @@
 #ifndef NOMINMAX
 #   define NOMINMAX
 #endif
+
+
 #include <windows.h>
 #endif
+
+// appllama (APPLLAMA_FWD_LOG=<file>): one line per target forward, draft and acceptance, for the per-row-count time
+// breakdown of real requests (directive #4): "fwd <rows> <ms> <out>", "draft <ms>", "acc <rows> <accepted>"
+static FILE * appl_fwd_log() {
+    static FILE * f = [] { const char * e = getenv("APPLLAMA_FWD_LOG"); return e ? fopen(e, "a") : (FILE *) nullptr; }();
+    return f;
+}
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -3928,7 +3937,9 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                const int64_t appl_d0 = ggml_time_us();
                 common_speculative_draft(spec.get());
+                if (FILE * lf = appl_fwd_log()) { fprintf(lf, "draft %.3f\n", (ggml_time_us() - appl_d0) / 1000.0); fflush(lf); }
             });
         }
 
@@ -4722,6 +4733,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (FILE * lf = appl_fwd_log()) {
+            fprintf(lf, "fwd %d %.3f %d\n", (int) batch.view.size(), (ggml_time_us() - appl_t0) / 1000.0, (int) has_output); fflush(lf);
+        }
         if (appl_t && batch.view.size() <= 16) {
             const int64_t t1 = ggml_time_us();
             if (appl_prev_end) { appl_gap += (appl_t0 - appl_prev_end) / 1000.0; appl_dec += (t1 - appl_t0) / 1000.0; appl_n++; }
@@ -4998,6 +5012,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                if (FILE * lf = appl_fwd_log()) { fprintf(lf, "acc %zu %zu\n", spec_i_batch.size(), accepted.size()); fflush(lf); }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
