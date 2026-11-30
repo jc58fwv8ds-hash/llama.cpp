@@ -3198,6 +3198,26 @@ static int appl_rp(ggml_metal_op_t ctx, const ggml_tensor * op) {
     return 1;
 }
 
+// rem5: SWIGLU folded into the gate product's epilogue (REM5_FUSE_GLU, default on).
+// The graph runs gate, up, GLU(SWIGLU, src0 = gate, src1 = up, not swapped); the up MUL_MAT followed by that GLU (all F32,
+// contiguous, same shape) runs one kernel that writes silu(gate) * up to the GLU node; up's own output is never stored.
+static bool rem5_fuse_glu_on() {
+    static const bool on = [] { const char * e = rem5_getenv("REM5_FUSE_GLU"); return !e || strcmp(e, "0") != 0; }();
+    return on;
+}
+static const ggml_tensor * rem5_glu_after(ggml_metal_op_t ctx, int idx, const ggml_tensor * op) {
+    if (!rem5_fuse_glu_on() || !ctx->use_fusion() || idx + 1 >= ctx->n_nodes()) return nullptr;
+    const ggml_tensor * g = ctx->node(idx + 1);
+    if (g->op != GGML_OP_GLU || ggml_get_glu_op(g) != GGML_GLU_OP_SWIGLU) return nullptr;
+    if (g->src[1] != op || !g->src[0] || ggml_get_op_params_i32(g, 1) != 0) return nullptr;
+    const ggml_tensor * u = g->src[0];   // the gate
+    if (op->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32) return nullptr;
+    if (!ggml_is_contiguous(op) || !ggml_is_contiguous(u) || !ggml_is_contiguous(g)) return nullptr;
+    if (!ggml_are_same_shape(op, u) || !ggml_are_same_shape(op, g)) return nullptr;
+    if (op->ne[2] != 1 || op->ne[3] != 1) return nullptr;
+    return g;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3395,7 +3415,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
                 if (const char * e = rem5_getenv("REM5_I8D_TILE")) sscanf(e, "%d,%d,%d,%d", &tile[0], &tile[1], &tile[2], &tile[3]);
             }
             char mname[96];
-            snprintf(mname, sizeof(mname), "kernel_appl_mul_mm_i8d_%d_%d_%d_%d", tile[0], tile[1], tile[2], tile[3]);
+            const ggml_tensor * glu = rem5_glu_after(ctx, idx, op);
+            if (glu && !(tile[0] == 64 && tile[1] == 128 && tile[2] == 128 && tile[3] == 4)) glu = nullptr;
+            if (glu) snprintf(mname, sizeof(mname), "kernel_rem5_mul_mm_i8d_glu_%d_%d_%d_%d", tile[0], tile[1], tile[2], tile[3]);
+            else     snprintf(mname, sizeof(mname), "kernel_appl_mul_mm_i8d_%d_%d_%d_%d", tile[0], tile[1], tile[2], tile[3]);
             auto p_mm = ggml_metal_library_get_pipeline(lib, mname);
             if (!p_mm.pipeline) p_mm = ggml_metal_library_compile_pipeline(lib, mname, mname, nullptr);
             // the weight as int8, one scale per row and segment
@@ -3435,10 +3458,16 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_bq, 2);
             ggml_metal_encoder_set_buffer  (enc, bid_sw, 3);
             ggml_metal_encoder_set_buffer  (enc, bid_sb, 4);
-            ggml_metal_encoder_set_buffer  (enc, bid_dst, 5);
+            ggml_metal_encoder_set_buffer  (enc, glu ? ggml_metal_get_buffer_id(glu) : bid_dst, 5);
             ggml_metal_encoder_set_bytes   (enc, &nseg, sizeof(nseg), 6);
+            if (glu) ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(glu->src[0]), 7);
             ggml_metal_encoder_set_threadgroup_memory_size(enc, (tile[0] + tile[1])*sizeof(float), 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, (Npad + tile[1] - 1)/tile[1], (M + tile[0] - 1)/tile[0], 1, tile[3]*32, 1, 1);
+            if (glu) {
+                static const bool log = rem5_getenv("REM5_FUSE_LOG") != nullptr;
+                if (log) fprintf(stderr, "rem5 fuse glu: %s -> %s\n", op->name, glu->name);
+                return 2;
+            }
             return 1;
         }
         snprintf(name, sizeof(name), "kernel_appl_rowscale_%s", ggml_type_name(op->src[0]->type));

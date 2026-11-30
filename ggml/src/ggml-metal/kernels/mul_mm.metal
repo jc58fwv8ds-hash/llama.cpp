@@ -2656,6 +2656,68 @@ kernel void kernel_appl_mul_mm_i8d(
     }
 }
 
+// rem5: the up product with SWIGLU in its epilogue: silu(gate) * up is written to the GLU node (the up product itself is never stored)
+template<int NRA, int NRB, int KS, int NSG>
+kernel void kernel_rem5_mul_mm_i8d_glu(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const int8_t * wq,
+        device const int8_t * bq,
+        device const float  * sw,
+        device const float  * sb,
+        device       char   * dst,
+        constant       int  & nseg,
+        device const float  * gate,
+        threadgroup  char   * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int K = args.ne00, M = args.ne0, N = args.ne1, L = K / nseg;
+    const int Npad = (N + 127) / 128 * 128;
+    const int ra = tgpig.y * NRA, rb = tgpig.x * NRB;
+    threadgroup float * tsw = (threadgroup float *) shmem;   // [NRA] row scales of the segment
+    threadgroup float * tsb = tsw + NRA;                      // [NRB] token scales of the segment
+
+    auto tA = tensor((device int8_t *) wq, dextents<int32_t, 2>(K, M));
+    auto tB = tensor((device int8_t *) bq, dextents<int32_t, 2>(K, Npad));
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, KS, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<NSG>> mm;
+    auto sB0 = tB.template slice<KS, NRB>(0, rb);
+    auto sA0 = tA.template slice<KS, NRA>(0, ra);
+    auto cT  = mm.template get_destination_cooperative_tensor<decltype(sB0), decltype(sA0), int32_t>();
+    constexpr int CAP = NRA*NRB/(NSG*32);
+    float acc[CAP];
+    for (int e = 0; e < CAP; e++) acc[e] = 0.0f;
+
+    for (int seg = 0; seg < nseg; seg++) {
+        if (tiitg < NRA) tsw[tiitg] = sw[(ra + tiitg)*nseg + seg];
+        for (int t = tiitg; t < NRB; t += NSG*32) tsb[t] = sb[(rb + t)*nseg + seg];
+        for (ushort e = 0; e < cT.get_capacity(); e++) if (cT.is_valid_element(e)) cT[e] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k0 = seg*L; k0 < (seg+1)*L; k0 += KS) {
+            auto sB = tB.template slice<KS, NRB>(k0, rb);
+            auto sA = tA.template slice<KS, NRA>(k0, ra);
+            mm.run(sB, sA, cT);
+        }
+        for (ushort e = 0; e < cT.get_capacity() && e < CAP; e++) {
+            if (!cT.is_valid_element(e)) continue;
+            auto i = cT.get_multidimensional_index(e);
+            acc[e] += (float) cT[e] * tsw[i[0]] * tsb[i[1]];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float * D = (device float *) dst;
+    for (ushort e = 0; e < cT.get_capacity() && e < CAP; e++) {
+        if (!cT.is_valid_element(e)) continue;
+        auto i = cT.get_multidimensional_index(e);
+        const int m = ra + i[0], n = rb + i[1];
+        if (n < N && m < M) { const float x0 = gate[(size_t) n * M + m]; D[(size_t) n * M + m] = x0 / (1.0f + exp(-x0)) * acc[e]; }
+    }
+}
+
+#define REM5_I8D_GLU(NRA, NRB, KS, NSG) template [[host_name("kernel_rem5_mul_mm_i8d_glu_" #NRA "_" #NRB "_" #KS "_" #NSG)]] kernel void kernel_rem5_mul_mm_i8d_glu<NRA, NRB, KS, NSG>( \
+    constant ggml_metal_kargs_mul_mm &, device const int8_t *, device const int8_t *, device const float *, device const float *, device char *, constant int &, device const float *, threadgroup char *, uint3, ushort);
+REM5_I8D_GLU(64, 128, 128, 4)
+
 #define APPL_I8D(NRA, NRB, KS, NSG) template [[host_name("kernel_appl_mul_mm_i8d_" #NRA "_" #NRB "_" #KS "_" #NSG)]] kernel void kernel_appl_mul_mm_i8d<NRA, NRB, KS, NSG>( \
     constant ggml_metal_kargs_mul_mm &, device const int8_t *, device const int8_t *, device const float *, device const float *, device char *, constant int &, threadgroup char *, uint3, ushort);
 APPL_I8D(64, 128, 128, 4) APPL_I8D(128, 128, 128, 4) APPL_I8D(128, 128, 128, 8) APPL_I8D(64, 128, 64, 4) APPL_I8D(64, 128, 256, 4)
