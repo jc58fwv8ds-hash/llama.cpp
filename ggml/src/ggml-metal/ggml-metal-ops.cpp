@@ -3004,7 +3004,11 @@ static int appl_mm16(ggml_metal_op_t ctx, const ggml_tensor * op) {
     const bool pf = tab && appl_pf16();
     if (pf)               snprintf(name, sizeof(name), "kernel_appl_pf16_iq2_xxs_4_32_r%d", N <= 8 ? 0 : NR);
     else if (tab && wide) snprintf(name, sizeof(name), "kernel_appl_sg16w_iq2_xxs_4_64_r%d", NR);
-    else             snprintf(name, sizeof(name), "kernel_appl_sg16_%s_4_r%d", ggml_type_name(op->src[0]->type), NR);
+    else {
+        // APPLLAMA_SG16MX (default on): the accumulator in registers, as kernel_appl_t32mx (no stack in the K loop)
+        static const bool sx = [] { const char * e = getenv("APPLLAMA_SG16MX"); return !e || strcmp(e, "0") != 0; }();
+        snprintf(name, sizeof(name), sx ? "kernel_appl_sx16_%s_4_r%d" : "kernel_appl_sg16_%s_4_r%d", ggml_type_name(op->src[0]->type), NR);
+    }
     GGML_UNUSED(nsg);
     const int nsg_k = 4;
     const size_t smem = std::max((size_t) nsg_k*32*(pf ? 32 : 64)*sizeof(uint16_t), (size_t) nsg_k*16*NR*32*sizeof(float)) + (tab ? 256*8 + 128 : 0);
