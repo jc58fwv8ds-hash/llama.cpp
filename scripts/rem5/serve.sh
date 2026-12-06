@@ -14,8 +14,13 @@
 # Memory (32 GiB Mac): the model keeps about 22.5 GB on the GPU and the image projector 0.9 GB; KV for 48K tokens is about
 # 1.2 GB. The RAM prompt cache is 1 GiB (one state is ~45 KB per token, 0.9 GB at 20K tokens): reuse beyond the last entry
 # comes from the SSD tier, whose writer shares the state buffers instead of copying them. No other large model may be resident: the script refuses to start while one is (splash/Backburner, the Strata
-# server, mlx_lm.server, another llama-server) and unloads Ollama's models. While it runs, swap is checked every 5 s; past
-# the swap at start + SWAP_MARGIN_MB (2048) the server is stopped and the reason is logged (exit 75).
+# server, mlx_lm.server, another llama-server) and unloads Ollama's models.
+#
+# Guard: the server's own memory (its physical footprint, `footprint -p`: what it allocated, resident, compressed or
+# swapped; the model file it maps is not counted) is read every 5 s, and past MEM_LIMIT_MB the server is stopped and the
+# reason is written to ~/Library/Logs/rem5-qwen/guard-stops.log. Until 2026-12-06 the guard watched the whole Mac's swap
+# (start + 2 GB): with the 24 GB model resident on a 32 GB Mac swap creeps up from other programs being paged out, and it
+# stopped the server in the middle of small requests; a restart then measured a new start, so the limit crept up too.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,11 +32,12 @@ PORT=${PORT:-8088}
 CTX=${CTX:-49152}                                           # longest Factory prompt 18.5K + edit output limit 16,384
 CACHE_DIR=${CACHE_DIR:-$HOME/Library/Caches/rem5-qwen/pcache}
 CACHE_DISK_MIB=${CACHE_DISK_MIB:-32768}
-SWAP_MARGIN_MB=${SWAP_MARGIN_MB:-2048}
+MEM_LIMIT_MB=${MEM_LIMIT_MB:-7168}                       # the server's own footprint; idle 2.8 GB; measured peak 4.7 GB (36.8K-token prompt restored from the SSD); worst case ~6.2 GB (48K restore + 1 GiB RAM cache)
 LOG_DIR=$HOME/Library/Logs/rem5-qwen
 PIDFILE=$LOG_DIR/server.pid
 
 log() { echo "serve: $*" >&2; }
+footprint_mb() { footprint -p "$1" -f bytes 2>/dev/null | sed -n -E 's/.*Footprint: ([0-9]+) B.*/\1/p' | awk '{ printf "%d", $1 / 1048576 }'; }
 swap_mb() { sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9.]+)M.*/\1/' | cut -d. -f1; }
 healthy() { curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '^200$'; }
 port_in_use() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
@@ -77,19 +83,17 @@ run() {
                 --cache-disk "$CACHE_DIR" --cache-disk-size "$CACHE_DISK_MIB" --checkpoint-every 4096)
     [ -n "$MMPROJ" ] && args+=(--mmproj "$MMPROJ")
 
-    local base limit
-    base=$(swap_mb); limit=$(( base + SWAP_MARGIN_MB ))
-    log "$(cat "$HERE/VERSION" 2>/dev/null || echo 'version unknown'); port $PORT, ctx $CTX, swap at start ${base} MB (limit ${limit} MB)"
+    log "$(cat "$HERE/VERSION" 2>/dev/null || echo 'version unknown'); port $PORT, ctx $CTX; guard: server footprint over ${MEM_LIMIT_MB} MB (swap now $(swap_mb) MB)"
 
     # The guard watches this process, which exec turns into llama-server (same pid).
     local me=$$
     (
         trap '' INT
         while kill -0 "$me" 2>/dev/null; do
-            s=$(swap_mb)
-            if [ "$s" -gt "$limit" ]; then
-                echo "serve: swap ${s} MB passed the limit ${limit} MB (start ${base} + ${SWAP_MARGIN_MB}): stopping the server" >&2
-                echo "$(date '+%F %T') swap ${s} MB > ${limit} MB: stopped" >> "$LOG_DIR/swap-stops.log"
+            m=$(footprint_mb "$me")
+            if [ -n "$m" ] && [ "$m" -gt "$MEM_LIMIT_MB" ]; then
+                echo "serve: the server's footprint ${m} MB passed the limit ${MEM_LIMIT_MB} MB (swap $(swap_mb) MB): stopping the server" >&2
+                echo "$(date '+%F %T') footprint ${m} MB > ${MEM_LIMIT_MB} MB (swap $(swap_mb) MB): stopped" >> "$LOG_DIR/guard-stops.log"
                 kill -TERM "$me" 2>/dev/null
                 sleep 20; kill -0 "$me" 2>/dev/null && kill -KILL "$me"
                 exit 0
@@ -126,6 +130,7 @@ case "${1:-run}" in
         if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then echo "pid $(cat "$PIDFILE")"; else echo "no background server"; fi
         healthy && echo "health: ok (127.0.0.1:$PORT)" || echo "health: no answer on $PORT"
         curl -s -m 2 "http://127.0.0.1:$PORT/props" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print("model:", d.get("model_path")); print("ctx:", d.get("default_generation_settings",{}).get("n_ctx")); print("modalities:", d.get("modalities"))' 2>/dev/null
+        [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null && echo "footprint: $(footprint_mb "$(cat "$PIDFILE")") MB (guard ${MEM_LIMIT_MB} MB)"
         echo "swap: $(swap_mb) MB"
         cat "$HERE/VERSION" 2>/dev/null ;;
     *) echo "usage: $0 [run|start|stop|status]" >&2; exit 64 ;;
