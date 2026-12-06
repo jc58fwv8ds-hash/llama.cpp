@@ -656,6 +656,10 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_path;            // rem5: directory of the SSD tier under the prompt cache, empty = off
+    int32_t cache_disk_mib      = 65536;    // rem5: size limit of the SSD tier in MiB, 0 = no limit
+    int32_t cache_disk_min      = 2048;     // rem5: shortest prompt in tokens the SSD tier keeps
+    int32_t checkpoint_every    = 0;        // rem5: also checkpoint at every multiple of this many prompt tokens, 0 = off
 
     // llama-connect params
     bool        server_connect      = false;

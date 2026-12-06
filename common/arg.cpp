@@ -1692,6 +1692,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk"}, "DIR",
+        "keep prompt cache entries on disk in DIR as well, across restarts; a prompt that misses the RAM cache "
+        "restores the longest matching entry from disk (default: off, requires --cache-ram)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-size"}, "N",
+        string_format("size limit of the disk prompt cache in MiB, the least recently used entries go first (default: %d, 0 - no limit)", params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-every"}, "N",
+        string_format("also make a context checkpoint at every multiple of N prompt tokens, so a prompt that shares only "
+            "part of a cached one resumes from the last multiple before they differ (default: %d, 0 - off)", params.checkpoint_every),
+        [](common_params & params, int value) {
+            params.checkpoint_every = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_EVERY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min"}, "N",
+        string_format("shortest prompt in tokens the disk prompt cache keeps (default: %d)", params.cache_disk_min),
+        [](common_params & params, int value) {
+            params.cache_disk_min = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

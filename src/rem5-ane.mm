@@ -44,7 +44,14 @@ namespace appllama {
 static const unsigned kQos = 25;
 static const int kBuckets[] = { 256, 512, 1024 };
 // const mode: the one row count programs are built for - a batch, or half of one when its halves interleave
-static int const_rows_now() { static const int v = rem5_getenv("REM5_HALVES") && atoi(rem5_getenv("REM5_HALVES")) ? 512 : 1024; return v; }
+// REM5_HALVES set: 512 if nonzero, else 1024; unset: the model's default (ane_set_default_const_rows, 1024 unless a
+// model sets it before building its first program, as qwen4exp does with 512 for its default 512-row ubatch)
+static int g_default_rows = 1024;
+void ane_set_default_const_rows(int r) { g_default_rows = r; }
+static int const_rows_now() {
+    static const int env = [] { const char * e = rem5_getenv("REM5_HALVES"); return e ? (atoi(e) ? 512 : 1024) : 0; }();
+    return env ? env : g_default_rows;
+}
 #define kConstRows (const_rows_now())
 // REM5_ANE_ROWS2: a second, smaller row count (256) built beside kConstRows, for the smaller half of an odd-sized batch
 static int rows2_now() {
@@ -108,6 +115,36 @@ struct blobs {
     }
 };
 
+// rem5 (12/06, REM5_ANE_BLK=B): one scale per B columns instead of per row (B = 32 rebuilds Q8_0 weights exactly);
+// used by the linear slices and by an FFN slice of one channel chunk (REM5_ANE_CHUNKS=1)
+static int ane_blk() { static const int v = [] { const char * e = rem5_getenv("REM5_ANE_BLK"); return e ? atoi(e) : 0; }(); return v; }
+static void quant_blk(const float * src, int rows, int cols, int64_t stride, int B, std::vector<int8_t> & q, std::vector<_Float16> & sc) {
+    const int nb = cols / B;
+    q.resize((size_t) rows * cols); sc.resize((size_t) rows * nb);
+    for (int r = 0; r < rows; r++) for (int b = 0; b < nb; b++) {
+        const float * x = src + (int64_t) r * stride + (int64_t) b * B;
+        float mx = 0.0f; for (int c = 0; c < B; c++) mx = std::max(mx, std::fabs(x[c]));
+        const _Float16 s16 = (_Float16) (mx > 0.0f ? mx / 127.0f : 1.0f);
+        const float s = (float) s16, inv = 1.0f / s;
+        for (int c = 0; c < B; c++) q[(size_t) r * cols + (size_t) b * B + c] = (int8_t) std::lrint(std::max(-127.0f, std::min(127.0f, x[c] * inv)));
+        sc[(size_t) r * nb + b] = s16;
+    }
+}
+// rem5 (12/06, REM5_ANE_KCH=n): a linear slice's input columns in n chunks, each with its own per-row scales, laid out
+// [n][rows][cols/n] (the program runs one batched matmul over the chunks and sums them): finer scales without blockwise
+// scales, which the compiler refuses (InvalidMILProgram for any block of columns, 12/06)
+static int ane_kch() { static const int v = [] { const char * e = rem5_getenv("REM5_ANE_KCH"); return e ? atoi(e) : 1; }(); return v; }
+static void quant_rows(const float * src, int rows, int cols, int64_t stride, std::vector<int8_t> & q, std::vector<_Float16> & sc);
+static void quant_kch(const float * src, int rows, int cols, int n, std::vector<int8_t> & q, std::vector<_Float16> & sc) {
+    const int cc = cols / n;
+    std::vector<int8_t> qk; std::vector<_Float16> sk;
+    q.resize((size_t) rows * cols); sc.resize((size_t) rows * n);
+    for (int k = 0; k < n; k++) {
+        quant_rows(src + (size_t) k * cc, rows, cc, cols, qk, sk);
+        memcpy(q.data() + (size_t) k * rows * cc, qk.data(), qk.size());
+        memcpy(sc.data() + (size_t) k * rows, sk.data(), sk.size() * sizeof(_Float16));
+    }
+}
 static void quant_rows(const float * src, int rows, int cols, int64_t stride, std::vector<int8_t> & q, std::vector<_Float16> & sc) {
     q.resize((size_t) rows * cols); sc.resize(rows);
     for (int r = 0; r < rows; r++) {
@@ -129,6 +166,7 @@ struct program {
 
 struct ane_ffn {
     int n_embd = 0, n_ff = 0, C = 0, n_layer = 0;
+    bool lin = false;                // rem5 (12/06): a plain matmul y[R, C] = x[R, n_embd] W^T (ane_lin_create), not the FFN
     Class SurfObj = nil, Request = nil;
     id client = nil;
     std::vector<layer_w> layers;
@@ -251,6 +289,15 @@ ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer) {
 
 void ane_ffn_free(ane_ffn * a) { delete a; }
 
+ane_ffn * ane_lin_create(int n_in, int n_out, int n_layer) {
+    ane_ffn * a = ane_ffn_create(n_in, n_out, n_out, n_layer);
+    if (!a) return nullptr;
+    a->lin = true;
+    a->y  = make_surf(1024, n_out, false);
+    a->y2 = make_surf(1024, n_out, false);
+    return a;
+}
+
 static void fill_i8(surf & s, const float * src, int rows, int cols, int64_t src_stride, int col0, std::vector<_Float16> & scales) {
     IOSurfaceLock(s.s, 0, nil);
     uint8_t * base = (uint8_t *) IOSurfaceGetBaseAddress(s.s);
@@ -286,20 +333,45 @@ static int rem5_ane_chunks(int C) {
 bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down) {
     layer_w & w = a->layers[il];
     const int H = a->n_embd, C = a->C;
+    if (const_mode() && a->lin) {
+        std::vector<int8_t> q; std::vector<_Float16> sc;
+        blobs b; ane_ffn::cw o;
+        if (ane_kch() > 1 && H % (ane_kch() * 64) == 0) quant_kch(gate, C, H, ane_kch(), q, sc);
+        else if (ane_blk() > 0 && H % ane_blk() == 0) quant_blk(gate, C, H, H, ane_blk(), q, sc); else quant_rows(gate, C, H, H, q, sc);
+        o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1);
+        uint64_t hsh = 1469598103934665603ull ^ b.f.size();
+        { const uint64_t * w64 = (const uint64_t *) b.f.data(); for (size_t i = 0; i < b.f.size() / 8; i++) { hsh ^= w64[i]; hsh *= 0x100000001b3ull; hsh ^= hsh >> 29; } }
+        NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/rem5/ane"];
+        NSString * dir = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"lin-%d-%d-%016llx", H, C, (unsigned long long) hsh]];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString * path = [dir stringByAppendingPathComponent:@"weights.bin"];
+        NSDictionary * at = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        if (!at || [at fileSize] != b.f.size()) [[NSData dataWithBytesNoCopy:b.f.data() length:b.f.size() freeWhenDone:NO] writeToFile:path atomically:YES];
+        a->cache_dirs.push_back(dir.lastPathComponent.UTF8String);
+        w.blob = path.UTF8String;
+        if ((int) a->cofs.size() < (int) a->layers.size()) a->cofs.resize(a->layers.size());
+        a->cofs[il] = o;
+        w.set = true;
+        return true;
+    }
     if (const_mode()) {
         std::vector<int8_t> q; std::vector<_Float16> sc;
         blobs b; ane_ffn::cw o;
         const int Kc = rem5_ane_chunks(C), Cc = C / Kc;
         o.gk.clear(); o.sgk.clear(); o.uk.clear(); o.suk.clear();
         // chunked: only the chunk blobs are written (the whole-tensor blobs would double the cache, 8.6 -> 16 GB)
+        const bool bk = Kc == 1 && ane_blk() > 0 && H % ane_blk() == 0 && C % ane_blk() == 0;
+        if (bk) quant_blk(gate, C, H, H, ane_blk(), q, sc); else
         quant_rows(gate, C, H, H, q, sc); if (Kc == 1) { o.g = b.add(q.data(), q.size(), 4); o.sg = b.add(sc.data(), sc.size()*2, 1); }
         if (Kc > 1) for (int k = 0; k < Kc; k++) {
             o.gk.push_back(b.add(q.data() + (size_t) k * Cc * H, (size_t) Cc * H, 4)); o.sgk.push_back(b.add(sc.data() + (size_t) k * Cc, (size_t) Cc * 2, 1));
         }
+        if (bk) quant_blk(up, C, H, H, ane_blk(), q, sc); else
         quant_rows(up,   C, H, H, q, sc); if (Kc == 1) { o.u = b.add(q.data(), q.size(), 4); o.su = b.add(sc.data(), sc.size()*2, 1); }
         if (Kc > 1) for (int k = 0; k < Kc; k++) {
             o.uk.push_back(b.add(q.data() + (size_t) k * Cc * H, (size_t) Cc * H, 4)); o.suk.push_back(b.add(sc.data() + (size_t) k * Cc, (size_t) Cc * 2, 1));
         }
+        if (bk) quant_blk(down, H, C, C, ane_blk(), q, sc); else
         quant_rows(down, H, C, C, q, sc); if (Kc == 1) o.d = b.add(q.data(), q.size(), 4); o.sd = b.add(sc.data(), sc.size()*2, 1);
         {   // the down weights again as K column chunks [H][C/K] (the program splits the channels, rem5_ane_chunks)
             const int K = rem5_ane_chunks(C), Ck = C / K;
@@ -347,17 +419,33 @@ static id build_const_program(ane_ffn * a, int il, int rows, program & pr) {
     const auto & o = a->cofs[il];
     auto S = [](uint64_t v) { return std::to_string(v); };
     auto t2 = [&](uint32_t r, uint32_t c) { return "tensor<fp16, [" + S(r) + ", " + S(c) + "]>"; };
+    // per-row scales, or one per ane_blk() columns (whole-tensor blobs only: the chunked FFN keeps per-row scales)
+    const bool blkd = ane_blk() > 0 && (a->lin || (int) o.dk.size() <= 1) && H % ane_blk() == 0 && C % ane_blk() == 0;
+    auto blk_cols = [&](uint32_t c) -> uint32_t { return blkd ? c / ane_blk() : 1; };
     auto cw = [&](const char * nm, uint32_t r, uint32_t c, uint64_t o8, uint64_t os) {
         return t2(r, c) + " " + nm + " = constexpr_blockwise_shift_scale(data = tensor<int8, [" + S(r) + ", " + S(c) +
                "]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(o8) + "))), scale = tensor<fp16, [" + S(r) +
-               ", 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(os) + "))))[name = string(\"" + nm + "\")]";
+               ", " + S(blk_cols(c)) + "]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(os) + "))))[name = string(\"" + nm + "\")]";
     };
     std::string B;
     auto line = [&](const std::string & t) { B += "        " + t + ";\n"; };
     line("tensor<fp16, " + dims(rows, H) + "> x_t = tensor_buffer_to_tensor<ios17>(input = x)");
     line(t2(rows, H) + " x2 = reshape(x = x_t, shape = tensor<int32, [2]>([" + S(rows) + ", " + S(H) + "]))");
     const int K = (int) o.dk.size() > 1 ? (int) o.dk.size() : 1;
-    if (K == 1) {
+    if (a->lin && ane_kch() > 1 && H % (ane_kch() * 64) == 0) {
+    const uint32_t n = ane_kch(), Hc = H / n;
+    auto t3 = [&](uint32_t d0, uint32_t d1, uint32_t d2) { return "tensor<fp16, [" + S(d0) + ", " + S(d1) + ", " + S(d2) + "]>"; };
+    line(t3(n, C, Hc) + " wg = constexpr_blockwise_shift_scale(data = tensor<int8, [" + S(n) + ", " + S(C) + ", " + S(Hc) +
+         "]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(o.g) + "))), scale = tensor<fp16, [" + S(n) + ", " + S(C) +
+         ", 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + S(o.sg) + "))))[name = string(\"wg\")]");
+    line(t3(rows, n, Hc) + " x3 = reshape(x = x2, shape = tensor<int32, [3]>([" + S(rows) + ", " + S(n) + ", " + S(Hc) + "]))");
+    line(t3(n, rows, Hc) + " xt = transpose(x = x3, perm = tensor<int32, [3]>([1, 0, 2]))");
+    line(t3(n, rows, C) + " dp = matmul(transpose_x = bool(false), transpose_y = bool(true), x = xt, y = wg)");
+    line(t2(rows, C) + " d = reduce_sum(x = dp, axes = tensor<int32, [1]>([0]), keep_dims = bool(false))");
+    } else if (a->lin) {
+    line(cw("wg", C, H, o.g, o.sg));
+    line(t2(rows, C) + " d = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wg)");
+    } else if (K == 1) {
     line(cw("wg", C, H, o.g, o.sg)); line(cw("wu", C, H, o.u, o.su)); line(cw("wd", H, C, o.d, o.sd));
     line(t2(rows, C) + " g = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wg)");
     line(t2(rows, C) + " u = matmul(transpose_x = bool(false), transpose_y = bool(true), x = x2, y = wu)");
@@ -385,7 +473,8 @@ static id build_const_program(ane_ffn * a, int il, int rows, program & pr) {
             }
         }
     }
-    line("tensor<fp16, " + dims(rows, H) + "> d4 = reshape(x = d, shape = tensor<int32, [4]>([1, 1, " + S(rows) + ", " + S(H) + "]))");
+    const uint32_t HO = a->lin ? C : H;
+    line("tensor<fp16, " + dims(rows, HO) + "> d4 = reshape(x = d, shape = tensor<int32, [4]>([1, 1, " + S(rows) + ", " + S(HO) + "]))");
     line(btype(a->y, rows) + " y = tensor_to_tensor_buffer<ios17>(input = d4, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" + strides_of(a->y, rows) + "))");
     const std::string mil = "program(1.3)\n{\n    func main<ios18>(" + btype(a->x, rows) + " x) {\n" + B + "    } -> (y);\n}\n";
     NSString * wpath = @(a->layers[il].blob.c_str());
@@ -441,7 +530,8 @@ static bool ready_const(ane_ffn * m) {
         }
         {
             NSString * root = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/rem5/ane"];
-            std::set<std::string> keep(m->cache_dirs.begin(), m->cache_dirs.end());
+            static std::set<std::string> keep;   // every instance of this process (the FFN slice and the linear ones)
+            keep.insert(m->cache_dirs.begin(), m->cache_dirs.end());
             for (NSString * e in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil]) {
                 if (!keep.count(e.UTF8String)) [[NSFileManager defaultManager] removeItemAtPath:[root stringByAppendingPathComponent:e] error:nil];
             }
@@ -671,7 +761,7 @@ void ane_ffn_metal_join(ane_ffn * a, int il, int slot, void * enc_obj_holder, vo
     if (rem5_getenv("REM5_ANE_TRACE")) fprintf(stderr, "ane join encode il=%d v=%llu\n", il, (unsigned long long) v);
     event(enc_obj_holder, (__bridge void *) a->ev_done[il], v, true);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>) obj(enc_obj_holder);
-    encode_conv(enc, a->p_out, slot ? a->yb2 : a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
+    encode_conv(enc, a->p_out, slot ? a->yb2 : a->yb, 0, (__bridge id<MTLBuffer>) dst_buf, dst_offs, a->lin ? a->C : a->n_embd, rows, a->y.stride, (uint32_t) dst_row_bytes);
 }
 
 int ane_ffn_const_rows(void) { return const_mode() ? kConstRows : 0; }

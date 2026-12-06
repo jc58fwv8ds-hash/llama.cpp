@@ -1093,6 +1093,19 @@ struct llama_model_base : public llama_model {
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
 
+    // a weight the arch did not create (TENSOR_SKIP) and wants requantized from the file at load time
+    // into its own buffer of the buffer type of *buft_from; *slot receives the tensor
+    struct requant_entry {
+        std::string           name;
+        ggml_type             type;
+        ggml_tensor **        slot;
+        ggml_tensor * const * buft_from;
+    };
+    std::vector<requant_entry> requant;
+
+    // helper: make the requant tensors after the mapped weights are loaded
+    void load_tensors_requant(llama_model_loader & ml);
+
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
 

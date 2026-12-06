@@ -1,10 +1,93 @@
+#include "rem5-env.h"
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#ifdef REM5_ANE_AVAILABLE
+#include "../rem5-ane-graph.h"
+#include "../rem5-ane.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
+#include <string>
+
+// the type an env var asks a weight to be requantized to at load time, GGML_TYPE_COUNT for none
+static ggml_type qwen4exp_requant_type(const char * env, const char * def) {
+    const char * e = rem5_getenv(env);
+    const std::string want = e ? e : def;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name && want == name && ggml_get_type_traits((ggml_type) t)->from_float_ref &&
+                !ggml_quantize_requires_imatrix((ggml_type) t)) {
+            return (ggml_type) t;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+// whether the file has the weight and it can change to that type
+static bool qwen4exp_requant_ok(llama_model_loader & ml, const std::string & name, ggml_type type) {
+    if (type == GGML_TYPE_COUNT) {
+        return false;
+    }
+    const auto * w = ml.get_weight(name.c_str());
+    return w && w->tensor->type != type && ggml_n_dims(w->tensor) <= 2 && w->tensor->ne[0] % ggml_blck_size(type) == 0;
+}
+
+#ifdef REM5_ANE_AVAILABLE
+// rem5 (12/06, REM5_ANE_LIN=bits): a share of a dense projection on the Neural Engine, beside the GPU's share of it.
+// bits: 1 the GDN qkvz, 2 attn_q, 4 ssm_out, 8 attn_output. Output-split (qkvz, q): the Neural Engine takes the last
+// output rows, concatenated after the GPU's; input-split (ssm_out, output): it takes the last input columns, added.
+// bit 16: z wholly on the Neural Engine (on by default since 12/06: REM5_ANE_LIN=16; 0 turns every site off).
+// REM5_ANE_LIN_SHARE: the fraction (rounded down to 256), default 1/3. Only a batch of the programs' row count.
+// force_c > 0: exactly that many (last) output rows; gpu_part: the two parts are returned apart (no concat), the
+// Neural Engine's as the result and the GPU's in *gpu_part
+static ggml_tensor * rem5_ane_mm(ggml_context * ctx0, ggml_cgraph * gf, const llama_model & model, int n_layer,
+        ggml_tensor * llama_layer::* field, int bit, bool split_k, ggml_tensor * x, int il,
+        int force_c = 0, ggml_tensor ** gpu_part = nullptr) {
+    static const int sites = [] { const char * e = rem5_getenv("REM5_ANE_LIN"); return e ? atoi(e) : 16; }();
+    static const double share = [] { const char * e = rem5_getenv("REM5_ANE_LIN_SHARE"); return e ? atof(e) : 1.0/3.0; }();
+    if (!(sites & bit)) return nullptr;
+    ggml_tensor * w = model.layers[il].*field;
+    if (!w || x->type != GGML_TYPE_F32 || ggml_nrows(x) != x->ne[1]) return nullptr;
+    const int rows = (int) x->ne[1];
+    const int cr = appllama::ane_ffn_const_rows();
+    if (cr <= 0 || rows != cr) return nullptr;
+    const int K = (int) w->ne[0], N = (int) w->ne[1];
+    const int D = split_k ? K : N;
+    const int c = force_c > 0 ? force_c : (int) (D * share) / 256 * 256;
+    if (c < 256 || c >= D) return nullptr;
+    std::vector<appllama::lin_slice> all;
+    for (int i = 0; i < n_layer; i++) {
+        const ggml_tensor * wi = model.layers[i].*field;
+        const bool same = wi && wi->ne[0] == K && wi->ne[1] == N;
+        all.push_back({ same ? wi : nullptr, split_k ? 0 : N - c, split_k ? K - c : 0 });
+    }
+    const void * key = &(model.layers[0].*field);
+    appllama::ane_ffn * a = appllama::ane_lin_for_model(key, split_k ? c : K, split_k ? N : c, n_layer, all);
+    appllama::layer_ud * ud = a ? appllama::ane_layer_ud(key, il, 0) : nullptr;
+    if (!ud) return nullptr;
+    x = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+    if (!split_k) {
+        ggml_tensor * started = appllama::ane_start(ctx0, x, ud);
+        ggml_build_forward_expand(gf, started);
+        ggml_tensor * g = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, K, N - c, w->nb[1], 0), x);
+        ggml_build_forward_expand(gf, g);
+        ggml_tensor * j = appllama::ane_join(ctx0, started, c, rows, ud);
+        if (gpu_part) { *gpu_part = g; return j; }
+        return ggml_concat(ctx0, g, j, 0);
+    }
+    ggml_tensor * xa = ggml_cont(ctx0, ggml_view_2d(ctx0, x, c, rows, x->nb[1], ggml_row_size(x->type, K - c)));
+    ggml_tensor * started = appllama::ane_start(ctx0, xa, ud);
+    ggml_build_forward_expand(gf, started);
+    ggml_tensor * xg = ggml_cont(ctx0, ggml_view_2d(ctx0, x, K - c, rows, x->nb[1], 0));
+    ggml_tensor * g = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, w, K - c, N, w->nb[1], 0), xg);
+    ggml_build_forward_expand(gf, g);
+    ggml_tensor * j = appllama::ane_join(ctx0, started, N, rows, ud);
+    return ggml_add(ctx0, g, j);
+}
+#endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -167,6 +250,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 
     switch (hparams.n_layer()) {
         case 48: type = LLM_TYPE_A3B; break;
+        case 40: type = LLM_TYPE_35B_A3B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
 }
@@ -187,11 +271,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
     hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, trunk_flags | TENSOR_ALLOW_RESHAPE);
-    hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
-    hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-    if (output == NULL) {
+    // REM5_OUT_TYPE: requantize output.weight at load time (default q5_K; 0 or the file's type keeps it as stored).
+    // It is read whole for every token, so a smaller type saves bandwidth; q5_K: tg +5%, KLD +0.002 over q8_0
+    static const ggml_type out_req = qwen4exp_requant_type("REM5_OUT_TYPE", "q5_K");
+    // REM5_HC_TYPE: the same for the hyper-connection mix weights (default off)
+    static const ggml_type hc_req  = qwen4exp_requant_type("REM5_HC_TYPE", "0");
+
+    // create a weight, or skip it and register it for load_tensors_requant when its type is to change
+    auto create_or_requant = [&](ggml_tensor *& slot, const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & ne, int flags,
+                                 ggml_type type, ggml_tensor * const * buft_from) {
+        if (!(flags & TENSOR_SKIP) && buft_from && *buft_from && qwen4exp_requant_ok(ml, name.str(), type)) {
+            create_tensor(name, ne, TENSOR_SKIP);
+            requant.push_back({ name.str(), type, &slot, buft_from });
+            return;
+        }
+        slot = create_tensor(name, ne, flags);
+    };
+
+    create_or_requant(hc_head_down, tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags, hc_req, &hc_head_norm);
+    create_or_requant(hc_head_up,   tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags, hc_req, &hc_head_norm);
+
+    ggml_type out_type = qwen4exp_requant_ok(ml, tn(LLM_TENSOR_OUTPUT, "weight").str(), out_req) ? out_req : GGML_TYPE_COUNT;
+    if (out_type != GGML_TYPE_COUNT && hc_head_norm != nullptr) {
+        // not mapped: load_tensors_requant makes it from the file after the mapped weights
+        create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_SKIP);
+        requant.push_back({ tn(LLM_TENSOR_OUTPUT, "weight").str(), out_type, &output, &hc_head_norm });
+    } else {
+        out_type = GGML_TYPE_COUNT;
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    }
+    if (output == NULL && out_type == GGML_TYPE_COUNT) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
@@ -250,13 +360,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // two HC modules per layer: before the token mixer, before the MoE
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
-        layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags);
-        create_merged(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT, hc_dim, hc_lr, hc,
-                layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject);
+        create_or_requant(layer.hc_attn_up, tn(LLM_TENSOR_HC_ATTN_UP, "weight", il), { hc_lr, hc_dim }, flags, hc_req, &layer.hc_attn_norm);
+        if (qwen4exp_requant_ok(ml, tn(LLM_TENSOR_HC_ATTN_DOWN_INJECT, "weight", il).str(), hc_req)) {
+            create_or_requant(layer.hc_attn_down_inject, tn(LLM_TENSOR_HC_ATTN_DOWN_INJECT, "weight", il), { hc_dim, hc_lr + hc }, flags, hc_req, &layer.hc_attn_norm);
+        } else {
+            create_merged(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT, hc_dim, hc_lr, hc,
+                    layer.hc_attn_down_inject, layer.hc_attn_down, layer.hc_attn_inject);
+        }
         layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
-        layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, flags);
-        create_merged(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT, hc_dim, hc_lr, hc,
-                layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
+        create_or_requant(layer.hc_ffn_up, tn(LLM_TENSOR_HC_FFN_UP, "weight", il), { hc_lr, hc_dim }, flags, hc_req, &layer.hc_ffn_norm);
+        if (qwen4exp_requant_ok(ml, tn(LLM_TENSOR_HC_FFN_DOWN_INJECT, "weight", il).str(), hc_req)) {
+            create_or_requant(layer.hc_ffn_down_inject, tn(LLM_TENSOR_HC_FFN_DOWN_INJECT, "weight", il), { hc_dim, hc_lr + hc }, flags, hc_req, &layer.hc_ffn_norm);
+        } else {
+            create_merged(LLM_TENSOR_HC_FFN_DOWN_INJECT, LLM_TENSOR_HC_FFN_DOWN, LLM_TENSOR_HC_FFN_INJECT, hc_dim, hc_lr, hc,
+                    layer.hc_ffn_down_inject, layer.hc_ffn_down, layer.hc_ffn_inject);
+        }
 
         if (!hparams.is_recr(il)) {
             // full attention: wq holds [q|gate] interleaved per head
@@ -313,8 +431,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         auto & nextn = layers[il].nextn;
         nextn.eh_proj      = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,      "weight", il), { 2*n_embd, n_embd }, mtp_flags);
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
-        // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
-        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
+        // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP)
+        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags);
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
@@ -449,6 +567,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
+
+#ifdef REM5_ANE_AVAILABLE
+    // rem5 (12/06): Neural Engine programs of 512 rows, the default ubatch (REM5_HALVES, when set, still decides)
+    appllama::ane_set_default_const_rows(512);
+#endif
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -626,14 +749,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
+    // one matmul over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns each
+    ggml_tensor * eh_in  = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
+    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens));
+    res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
@@ -673,7 +800,23 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
 
     if (model.layers[il].wqkv_z) {
         // qkv and z read the same input: one matmul, then the qkv rows and the z rows
-        ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+        ggml_tensor * qkvz = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+        {   // rem5 (REM5_ANE_LIN bit 16): z (the last rows) wholly on the Neural Engine, joined only where the gated norm
+            // reads it at the end of the layer; the GPU computes qkv and runs the delta net meanwhile
+            const int64_t n_z = hparams.ssm_d_state * hparams.ssm_dt_rank;
+            ggml_tensor * qkv = nullptr;
+            ggml_tensor * z = rem5_ane_mm(ctx0, gf, model, (int) hparams.n_layer(), &llama_layer::wqkv_z, 16, false, input, il, (int) n_z, &qkv);
+            if (z) {
+                qkv = ggml_reshape_3d(ctx0, qkv, qkv->ne[0], n_seq_tokens, n_seqs);
+                cb(qkv, "linear_attn_qkv_mixed", il);
+                cb(z, "z", il);
+                return { qkv, z };
+            }
+        }
+        qkvz = rem5_ane_mm(ctx0, gf, model, (int) hparams.n_layer(), &llama_layer::wqkv_z, 1, false, input, il);
+#endif
+        if (!qkvz) qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
         cb(qkvz, "linear_attn_qkvz", il);
 
         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
@@ -852,10 +995,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
+    ggml_tensor * scattered = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
+    ggml_build_forward_expand(gf, scattered);
+
+    // REM5_IDX_DIRECT: the indexer reads the pooled keys in the cache by cell, skipping the gather
+    static const bool idx_direct = [] { const char * e = rem5_getenv("REM5_IDX_DIRECT"); return e ? atoi(e) != 0 : true; }();
+
+    ggml_tensor * pooled = nullptr;
+    if (idx_direct) {
+        // a view of the scatter's result, so the scoring depends on the fresh pooled keys
+        pooled = ggml_view_3d(ctx0, scattered, idx_dim, 1, scattered->ne[1], scattered->nb[1], scattered->nb[1], 0);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+        cb(pooled, "indexer_k", il);
+    }
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -866,7 +1020,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = idx_direct
+        ? ggml_lightning_indexer_rows(ctx0, q, pooled, weights, inp_kpool->pool_mask, inp_kpool->pool_cells)
+        : ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
     cb(score, "indexer_score", il);
 
@@ -992,7 +1148,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+    // rem5 (REM5_ANE_ATTN=1): the first KV group's query heads on the Neural Engine (dense over the cells, with the QSA
+    // selection as its mask), the other group in the GPU's sparse flash attention at the same time. Off by default.
+    {
+        static const int min_rows = rem5_getenv("REM5_ANE_ATTN_MIN") ? atoi(rem5_getenv("REM5_ANE_ATTN_MIN")) : 512;
+        static const int min_kv   = rem5_getenv("REM5_ANE_ATTN_MINKV") ? atoi(rem5_getenv("REM5_ANE_ATTN_MINKV")) : 0;
+        const int64_t D = q->ne[0], n_head = q->ne[1], n_head_kv = k->ne[1], n_tokens = q->ne[2];
+        const int HQ = (int) (n_head / n_head_kv);
+        appllama::attn_ud * aud = nullptr;
+        if (n_tokens >= min_rows && n_head_kv > 1 && n_head % n_head_kv == 0 && cparams.flash_attn && !cparams.training &&
+            !inp->self_k_rot[il] && !inp->self_v_rot[il] && D == 256 && n_stream == 1 &&
+            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && v->nb[1] <= v->nb[2] && sel->type == GGML_TYPE_F16) {
+            aud = appllama::ane_attn_ud(&model, il, (int) hparams.n_layer(), (int) D, HQ);
+        }
+        const int n_kv_now = (int) k->ne[2];
+        if (aud && n_tokens <= appllama::ane_attn_ud_max_rows(aud) && n_kv_now <= appllama::ane_attn_ud_max_kv(aud) && n_kv_now >= min_kv) {
+            ggml_tensor * mask2 = ggml_reshape_2d(ctx0, sel, sel->ne[0], sel->ne[1]);
+            ggml_tensor * qc = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+            ggml_tensor * k0 = ggml_view_2d(ctx0, k, D, k->ne[2], k->nb[2], 0);
+            ggml_tensor * v0 = ggml_view_2d(ctx0, v, D, v->ne[2], v->nb[2], 0);
+            ggml_tensor * started = appllama::ane_attn_start(ctx0, qc, k0, v0, mask2, aud);
+            ggml_build_forward_expand(gf, started);
+            ggml_tensor * qg = ggml_view_3d(ctx0, qc, D, n_head - HQ, n_tokens, qc->nb[1], qc->nb[2], HQ * qc->nb[1]);
+            ggml_tensor * kg = ggml_view_4d(ctx0, k, D, n_head_kv - 1, k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], k->nb[1]);
+            ggml_tensor * vg = ggml_view_4d(ctx0, v, D, n_head_kv - 1, v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], v->nb[1]);
+            ggml_tensor * g = build_attn_mha(qg, kg, vg, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+            ggml_tensor * a = appllama::ane_attn_join(ctx0, started, (int) D, HQ, (int) n_tokens, aud);
+            a = ggml_reshape_2d(ctx0, a, D * HQ, n_tokens);
+            cur = ggml_concat(ctx0, a, g, 0);
+        }
+    }
+#endif
+    if (!cur) cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -1019,7 +1208,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+    ggml_tensor * Qcur_full = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+    if (!model.layers[il].wq_s) Qcur_full = rem5_ane_mm(ctx0, gf, model, (int) hparams.n_layer(), &llama_layer::wq, 2, false, cur, il);
+#endif
+    if (!Qcur_full) Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
     cb(Qcur_full, "Qcur_full", il);
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -1074,7 +1267,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    {
+        ggml_tensor * o = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+        if (!model.layers[il].wo_s) o = rem5_ane_mm(ctx0, gf, model, (int) hparams.n_layer(), &llama_layer::wo, 8, true, cur, il);
+#endif
+        cur = o ? o : build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    }
     cb(cur, "attn_output", il);
 
     return cur;
@@ -1213,7 +1412,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+    if (!model.layers[il].ssm_out_s) cur = rem5_ane_mm(ctx0, gf, model, (int) hparams.n_layer(), &llama_layer::ssm_out, 4, true, final_output, il);
+#endif
+    if (!cur) cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -1221,6 +1424,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+
+    // rem5 (REM5_ANE_SHEXP=C): the last C intermediate channels of the shared expert (C = 256 or all 512) on the Neural
+    // Engine, started before the routed experts so that it runs beside them; the GPU takes the rest. Default 512 since 12/06 (0 = off).
+    ggml_tensor * ane_started = nullptr;
+    void * ane_ud = nullptr;
+    int ane_cg = 0;
+#ifdef REM5_ANE_AVAILABLE
+    {
+        static const int sh_c = [] { const char * e = rem5_getenv("REM5_ANE_SHEXP"); return e ? atoi(e) : 512; }();
+        static const bool pad = [] { const char * e = rem5_getenv("REM5_ANE_PAD"); return e && atoi(e) != 0; }();
+        const auto & L = model.layers[il];
+        const int rows = (int) cur->ne[1];
+        const int cr = appllama::ane_ffn_const_rows();
+        const bool rows_ok = cr > 0 ? (rows == cr || (pad && rows >= 64 && rows <= cr)) : (rows >= 256 && rows <= 1024);
+        if (sh_c > 0 && L.ffn_gate_shexp && sh_c % 256 == 0 && sh_c <= (int) L.ffn_gate_shexp->ne[1] && rows_ok &&
+                cur->type == GGML_TYPE_F32 && !L.ffn_up_shexp_s && !L.ffn_gate_shexp_s && !L.ffn_down_shexp_s) {
+            const int n_ff_sh = (int) L.ffn_gate_shexp->ne[1];
+            std::vector<appllama::ffn_tensors> all;
+            for (int i = 0; i < (int) hparams.n_layer(); i++) all.push_back({ model.layers[i].ffn_gate_shexp, model.layers[i].ffn_up_shexp, model.layers[i].ffn_down_shexp });
+            appllama::ane_ffn * a = appllama::ane_for_model(&model, (int) n_embd, n_ff_sh, sh_c, (int) hparams.n_layer(), all);
+            appllama::layer_ud * ud = a ? appllama::ane_layer_ud(&model, il, 0) : nullptr;
+            // REM5_ANE_SHEXP_IDLE=1: the slice is built (the Neural Engine attention needs its client) but not used
+            static const bool idle = [] { const char * e = rem5_getenv("REM5_ANE_SHEXP_IDLE"); return e && atoi(e) != 0; }();
+            if (idle) ud = nullptr;
+            if (ud) {
+                cur = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                ane_started = appllama::ane_start(ctx0, cur, ud);
+                ggml_build_forward_expand(gf, ane_started);
+                ane_ud = ud;
+                ane_cg = n_ff_sh - sh_c;
+            }
+        }
+    }
+#endif
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
@@ -1241,7 +1478,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
+        ggml_tensor * ffn_shexp = nullptr;
+#ifdef REM5_ANE_AVAILABLE
+        if (ane_started) {
+            const auto & L = model.layers[il];
+            ggml_tensor * dg = nullptr;
+            if (ane_cg > 0) {
+                ggml_tensor * wg = ggml_view_2d(ctx0, L.ffn_gate_shexp, L.ffn_gate_shexp->ne[0], ane_cg, L.ffn_gate_shexp->nb[1], 0);
+                ggml_tensor * wu = ggml_view_2d(ctx0, L.ffn_up_shexp,   L.ffn_up_shexp->ne[0],   ane_cg, L.ffn_up_shexp->nb[1],   0);
+                ggml_tensor * wd = ggml_view_2d(ctx0, L.ffn_down_shexp, ane_cg, L.ffn_down_shexp->ne[1], L.ffn_down_shexp->nb[1], 0);
+                ggml_tensor * h = ggml_swiglu_split(ctx0, build_lora_mm(wg, cur, nullptr), build_lora_mm(wu, cur, nullptr));
+                dg = build_lora_mm(wd, h, nullptr);
+                ggml_build_forward_expand(gf, dg);
+            }
+            ggml_tensor * joined = appllama::ane_join(ctx0, ane_started, (int) n_embd, (int) cur->ne[1], (appllama::layer_ud *) ane_ud);
+            ffn_shexp = dg ? ggml_add(ctx0, dg, joined) : joined;
+        }
+#endif
+        if (!ffn_shexp) ffn_shexp =
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
                 model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,

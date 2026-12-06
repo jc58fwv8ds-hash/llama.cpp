@@ -7,6 +7,11 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <unordered_map>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -730,6 +735,67 @@ struct server_prompt_cache_state {
     }
 };
 
+// rem5: an SSD tier under the prompt cache, so long prompts survive eviction and restarts
+// an entry is one file: the tokens, the checkpoints and the slot state, as the RAM cache holds them
+struct server_prompt_disk {
+    server_prompt_disk(const std::string & dir, size_t limit_size, int32_t min_tokens, const std::string & fingerprint);
+    ~server_prompt_disk();
+
+    // queue a copy of the entry for writing, in the background
+    void save(const server_prompt_cache_state & state);
+
+    // read the entry that beats the given scores the most, by the rule the RAM cache uses
+    bool load_best(const server_tokens & tokens_new, float f_keep_best, float f_sim_best, server_prompt_cache_state & out);
+
+private:
+    struct entry {
+        std::string   path;
+        server_tokens tokens;
+        size_t        size;
+        int64_t       used;  // for LRU, unix seconds
+        std::vector<uint64_t> chain; // hash of the first i+1 blocks of tokens, full blocks only
+    };
+
+public:
+    // tokens per block of the hash chain
+    static constexpr size_t BLOCK = 256;
+
+    // hash of the first i+1 blocks for each full block, up to the first media token
+    static std::vector<uint64_t> hash_chain(const llama_tokens & tokens);
+
+private:
+    std::string dir;
+    size_t      limit_size;
+    int32_t     min_tokens;
+    std::string fingerprint;
+
+    std::mutex       mtx;       // guards entries, index and jobs
+    std::list<entry> entries;   // least recently used first
+
+    // chain hash -> the entries whose chain has it, so a lookup visits only entries sharing whole blocks
+    std::unordered_map<uint64_t, std::vector<const entry *>> index;
+
+    void index_add(const entry & e);    // mtx held
+    void index_remove(const entry & e); // mtx held
+
+    struct job {
+        std::string                path;
+        llama_tokens               tokens;
+        bool                       has_mtmd;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+        std::vector<uint8_t>       main;
+        std::vector<uint8_t>       drft;
+    };
+    std::deque<job>         jobs;
+    std::condition_variable cv;
+    bool                    stop = false;
+    std::thread             writer;
+
+    void scan();
+    void write(job & j);
+    void evict(); // mtx held
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -753,6 +819,16 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+    // rem5: the SSD tier, null when off
+    std::unique_ptr<server_prompt_disk> disk;
+
+    // pass a freshly saved entry to the SSD tier
+    void persist(const server_prompt_cache_state & state) {
+        if (disk) {
+            disk->save(state);
+        }
+    }
 };
 
 // used exclusively by router mode

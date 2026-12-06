@@ -11,6 +11,11 @@
 #include "server-common.h"
 
 #include <sstream>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
 
 //
 // task_params
@@ -1731,6 +1736,400 @@ json server_task_result_apply_lora::to_json() {
 }
 
 //
+// server_prompt_disk (rem5)
+//
+// file: "R5PC", u32 version, str fingerprint, u8 has_mtmd, u64 n + tokens, u32 n + checkpoints, blob main, blob drft
+// a checkpoint: i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max, blob tgt, blob dft, blob spec; a blob is u64 size + bytes
+
+static const uint32_t PROMPT_DISK_VERSION = 1;
+
+namespace {
+struct pd_writer {
+    FILE * f;
+    bool ok = true;
+    void raw(const void * p, size_t n) { ok = ok && fwrite(p, 1, n, f) == n; }
+    template<typename T> void val(T v) { raw(&v, sizeof(v)); }
+    void blob(const void * p, uint64_t n) { val<uint64_t>(n); if (n) { raw(p, n); } }
+};
+
+struct pd_reader {
+    FILE * f;
+    bool ok = true;
+    void raw(void * p, size_t n) { ok = ok && fread(p, 1, n, f) == n; }
+    template<typename T> T val() { T v{}; raw(&v, sizeof(v)); return v; }
+    // a blob holds bytes, v gets n / sizeof(element) elements
+    template<typename V> void blob(V & v) {
+        const uint64_t n = val<uint64_t>();
+        if (!ok || n > (1ull << 40) || n % sizeof(v[0]) != 0) { ok = false; return; }
+        v.resize(n / sizeof(v[0]));
+        if (n) { raw(v.data(), n); }
+    }
+    void skip_blob() {
+        const uint64_t n = val<uint64_t>();
+        ok = ok && fseeko(f, (off_t) n, SEEK_CUR) == 0;
+    }
+};
+
+// header up to and with the tokens; false if not an entry of this model
+bool pd_read_head(pd_reader & r, const std::string & fingerprint, bool & has_mtmd, llama_tokens & tokens) {
+    char magic[4];
+    r.raw(magic, 4);
+    if (!r.ok || memcmp(magic, "R5PC", 4) != 0 || r.val<uint32_t>() != PROMPT_DISK_VERSION) {
+        return false;
+    }
+    std::string fp;
+    r.blob(fp);
+    if (!r.ok || fp != fingerprint) {
+        return false;
+    }
+    has_mtmd = r.val<uint8_t>() != 0;
+    r.blob(tokens);
+    return r.ok;
+}
+
+uint64_t pd_hash(const llama_tokens & tokens) {
+    uint64_t h = 1469598103934665603ull;
+    for (llama_token t : tokens) {
+        h = (h ^ (uint32_t) t) * 1099511628211ull;
+    }
+    return h;
+}
+
+// 64-bit mix (splitmix64 finalizer)
+uint64_t pd_mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27; x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return x;
+}
+} // namespace
+
+std::vector<uint64_t> server_prompt_disk::hash_chain(const llama_tokens & tokens) {
+    std::vector<uint64_t> chain;
+    uint64_t h = 0x52454d35ull; // "REM5"
+    for (size_t b = 0; (b + 1)*BLOCK <= tokens.size(); ++b) {
+        for (size_t i = b*BLOCK; i < (b + 1)*BLOCK; ++i) {
+            if (tokens[i] == LLAMA_TOKEN_NULL) {
+                return chain; // media: the chain ends here
+            }
+            h = pd_mix(h ^ (uint32_t) tokens[i]);
+        }
+        chain.push_back(h);
+    }
+    return chain;
+}
+
+void server_prompt_disk::index_add(const entry & e) {
+    for (uint64_t h : e.chain) {
+        index[h].push_back(&e);
+    }
+}
+
+void server_prompt_disk::index_remove(const entry & e) {
+    for (uint64_t h : e.chain) {
+        auto it = index.find(h);
+        if (it == index.end()) {
+            continue;
+        }
+        auto & v = it->second;
+        v.erase(std::remove(v.begin(), v.end(), &e), v.end());
+        if (v.empty()) {
+            index.erase(it);
+        }
+    }
+}
+
+server_prompt_disk::server_prompt_disk(const std::string & dir, size_t limit_size, int32_t min_tokens, const std::string & fingerprint)
+    : dir(dir), limit_size(limit_size), min_tokens(min_tokens), fingerprint(fingerprint) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    scan();
+    writer = std::thread([this] {
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv.wait(lock, [this] { return stop || !jobs.empty(); });
+            if (jobs.empty()) {
+                return; // stop, all written
+            }
+            job j = std::move(jobs.front());
+            jobs.pop_front();
+            lock.unlock();
+            write(j);
+            lock.lock();
+        }
+    });
+}
+
+server_prompt_disk::~server_prompt_disk() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stop = true;
+    }
+    cv.notify_all();
+    if (writer.joinable()) {
+        writer.join();
+    }
+}
+
+void server_prompt_disk::scan() {
+    std::error_code ec;
+    size_t total = 0;
+    for (const auto & de : std::filesystem::directory_iterator(dir, ec)) {
+        if (!de.is_regular_file() || de.path().extension() != ".r5pc") {
+            continue;
+        }
+        FILE * f = fopen(de.path().string().c_str(), "rb");
+        if (!f) {
+            continue;
+        }
+        pd_reader r { f };
+        bool has_mtmd = false;
+        llama_tokens tokens;
+        const bool ok = pd_read_head(r, fingerprint, has_mtmd, tokens);
+        fclose(f);
+        if (!ok) {
+            continue; // another model's or a broken entry, left alone
+        }
+        const auto mtime = std::filesystem::last_write_time(de.path(), ec);
+        const int64_t used = std::chrono::duration_cast<std::chrono::seconds>(mtime.time_since_epoch()).count();
+        const size_t size = de.file_size(ec);
+        std::vector<uint64_t> chain = hash_chain(tokens);
+        entries.push_back({ de.path().string(), server_tokens(tokens, has_mtmd), size, used, std::move(chain) });
+        total += size;
+    }
+    entries.sort([](const entry & a, const entry & b) { return a.used < b.used; });
+    for (const auto & e : entries) {
+        index_add(e);
+    }
+    SRV_INF("disk prompt cache: %s, %zu entries, %.1f MiB (limit %.1f MiB)\n", dir.c_str(), entries.size(),
+            total / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+}
+
+void server_prompt_disk::save(const server_prompt_cache_state & state) {
+    const auto & tokens = state.prompt.tokens;
+    if ((int32_t) tokens.size() < min_tokens) {
+        return;
+    }
+    // media chunks are not serialized, text prompts only
+    const llama_tokens & ids = tokens.get_tokens();
+    for (llama_token t : ids) {
+        if (t == LLAMA_TOKEN_NULL) {
+            return;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto & e : entries) {
+            if (e.tokens.size() == tokens.size() && (size_t) e.tokens.get_common_prefix(tokens) == tokens.size()) {
+                return; // already on disk
+            }
+        }
+        if (jobs.size() >= 2) {
+            SRV_WRN("%s", "disk prompt cache: writer busy, entry not saved\n");
+            return;
+        }
+    }
+
+    job j;
+    char name[64];
+    snprintf(name, sizeof(name), "%016llx-%zu.r5pc", (unsigned long long) pd_hash(ids), ids.size());
+    j.path        = (std::filesystem::path(dir) / name).string();
+    j.tokens      = ids;
+    j.has_mtmd    = tokens.has_mtmd;
+    j.checkpoints = state.prompt.checkpoints;
+    j.main.assign(state.data.main.begin(), state.data.main.end());
+    j.drft.assign(state.data.drft.begin(), state.data.drft.end());
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        jobs.push_back(std::move(j));
+    }
+    cv.notify_one();
+}
+
+void server_prompt_disk::write(job & j) {
+    const int64_t t_start = ggml_time_us();
+    const std::string tmp = j.path + ".tmp";
+
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (!f) {
+        SRV_WRN("disk prompt cache: cannot write %s\n", tmp.c_str());
+        return;
+    }
+    pd_writer w { f };
+    w.raw("R5PC", 4);
+    w.val<uint32_t>(PROMPT_DISK_VERSION);
+    w.blob(fingerprint.data(), fingerprint.size());
+    w.val<uint8_t>(j.has_mtmd ? 1 : 0);
+    w.blob(j.tokens.data(), j.tokens.size()*sizeof(llama_token));
+    w.val<uint32_t>((uint32_t) j.checkpoints.size());
+    for (const auto & c : j.checkpoints) {
+        w.val<int64_t>(c->n_tokens);
+        w.val<int32_t>(c->id_task);
+        w.val<int32_t>(c->pos_min);
+        w.val<int32_t>(c->pos_max);
+        w.blob(c->data_tgt.data(),  c->data_tgt.size());
+        w.blob(c->data_dft.data(),  c->data_dft.size());
+        w.blob(c->data_spec.data(), c->data_spec.size());
+    }
+    w.blob(j.main.data(), j.main.size());
+    w.blob(j.drft.data(), j.drft.size());
+    const bool ok = w.ok && fflush(f) == 0;
+    fclose(f);
+
+    std::error_code ec;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        SRV_WRN("disk prompt cache: failed to write %s\n", j.path.c_str());
+        return;
+    }
+    std::filesystem::rename(tmp, j.path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return;
+    }
+    const size_t size = std::filesystem::file_size(j.path, ec);
+
+    server_tokens tokens(j.tokens, j.has_mtmd);
+    std::lock_guard<std::mutex> lock(mtx);
+    // an entry fully contained in the new one is obsolete, as in the RAM cache
+    for (auto it = entries.begin(); it != entries.end();) {
+        if ((size_t) it->tokens.get_common_prefix(tokens) == it->tokens.size()) {
+            std::filesystem::remove(it->path, ec);
+            index_remove(*it);
+            it = entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    entries.push_back({ j.path, std::move(tokens), size, (int64_t) time(nullptr), hash_chain(j.tokens) });
+    index_add(entries.back());
+    evict();
+    SRV_INF("disk prompt cache: saved %zu tokens, %.1f MiB in %.2f s\n", j.tokens.size(), size / (1024.0 * 1024.0),
+            (ggml_time_us() - t_start) / 1e6);
+}
+
+void server_prompt_disk::evict() {
+    if (limit_size == 0) {
+        return;
+    }
+    size_t total = 0;
+    for (const auto & e : entries) {
+        total += e.size;
+    }
+    std::error_code ec;
+    while (entries.size() > 1 && total > limit_size) {
+        // entries are kept oldest first
+        SRV_INF("disk prompt cache: removing least recently used entry (%zu tokens)\n", entries.front().tokens.size());
+        total -= entries.front().size;
+        std::filesystem::remove(entries.front().path, ec);
+        index_remove(entries.front());
+        entries.pop_front();
+    }
+}
+
+bool server_prompt_disk::load_best(const server_tokens & tokens_new, float f_keep_best, float f_sim_best, server_prompt_cache_state & out) {
+    std::string path;
+    {
+        // walk the chain of the new prompt: the entries met share whole blocks with it, the others have
+        // an lcp under one block, too short for f_keep >= 0.25 with entries of min_tokens >= 4 blocks
+        const int64_t t_start = ggml_time_us();
+        const std::vector<uint64_t> chain_new = hash_chain(tokens_new.get_tokens());
+
+        std::lock_guard<std::mutex> lock(mtx);
+        std::vector<const entry *> cand;
+        size_t n_blocks = 0;
+        for (uint64_t h : chain_new) {
+            auto it = index.find(h);
+            if (it == index.end()) {
+                break;
+            }
+            for (const entry * e : it->second) {
+                if (std::find(cand.begin(), cand.end(), e) == cand.end()) {
+                    cand.push_back(e);
+                }
+            }
+            ++n_blocks;
+        }
+        const bool scan_all = min_tokens < (int32_t) (4*BLOCK); // short entries could match within one block
+        SRV_TRC("disk prompt cache: chain of %zu blocks, %zu shared, %zu candidates of %zu entries%s, %.3f ms\n",
+                chain_new.size(), n_blocks, cand.size(), entries.size(), scan_all ? " (scanning all)" : "", (ggml_time_us() - t_start)/1000.0);
+
+        auto it_best = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (!scan_all && std::find(cand.begin(), cand.end(), &*it) == cand.end()) {
+                continue;
+            }
+            // the exact lcp guards against hash collisions and adds the tokens past the last shared block
+            const int lcp = it->tokens.get_common_prefix(tokens_new);
+            const float f_keep = float(lcp) / it->tokens.size();
+            const float f_sim  = float(lcp) / tokens_new.size();
+            if (f_keep < 0.25f) {
+                continue;
+            }
+            if (f_keep_best < f_keep && f_sim_best < f_sim) {
+                f_keep_best = f_keep;
+                f_sim_best  = f_sim;
+                it_best     = it;
+            }
+        }
+        if (it_best == entries.end()) {
+            return false;
+        }
+        path = it_best->path;
+        // most recently used last
+        it_best->used = time(nullptr);
+        entries.splice(entries.end(), entries, it_best);
+    }
+
+    const int64_t t_start = ggml_time_us();
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) {
+        return false;
+    }
+    pd_reader r { f };
+    bool has_mtmd = false;
+    llama_tokens tokens;
+    bool ok = pd_read_head(r, fingerprint, has_mtmd, tokens);
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+    const uint32_t n_ckpt = ok ? r.val<uint32_t>() : 0;
+    for (uint32_t i = 0; ok && r.ok && i < n_ckpt; ++i) {
+        auto c = std::make_shared<common_prompt_checkpoint>();
+        c->n_tokens = r.val<int64_t>();
+        c->id_task  = r.val<int32_t>();
+        c->pos_min  = r.val<int32_t>();
+        c->pos_max  = r.val<int32_t>();
+        r.blob(c->data_tgt);
+        r.blob(c->data_dft);
+        r.blob(c->data_spec);
+        checkpoints.push_back(std::move(c));
+    }
+    server_prompt_data data;
+    if (ok && r.ok) {
+        r.blob(data.main);
+        r.blob(data.drft);
+    }
+    ok = ok && r.ok;
+    fclose(f);
+    if (!ok) {
+        SRV_WRN("disk prompt cache: failed to read %s\n", path.c_str());
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+
+    out.prompt.tokens      = server_tokens(tokens, has_mtmd);
+    out.prompt.checkpoints = std::move(checkpoints);
+    out.data               = std::move(data);
+
+    SRV_INF("disk prompt cache: read %zu tokens, %zu checkpoints, %.1f MiB in %.2f s\n", tokens.size(), out.prompt.checkpoints.size(),
+            out.size() / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1e6);
+    SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_RESTORE__\n");
+    return true;
+}
+
 // server_prompt_cache
 //
 size_t server_prompt_cache::size() const {
@@ -1865,6 +2264,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             lcp_best    = lcp_cur;
 
             it_best = it;
+        }
+    }
+
+    // rem5: an entry on disk that beats the RAM ones joins the RAM cache and is restored from there
+    if (disk) {
+        server_prompt_cache_state st;
+        if (disk->load_best(tokens_new, f_keep_best, f_sim_best, st)) {
+            lcp_best    = st.prompt.tokens.get_common_prefix(tokens_new);
+            f_keep_best = float(lcp_best) / st.prompt.tokens.size();
+            f_sim_best  = float(lcp_best) / tokens_new.size();
+            states.push_back(std::move(st));
+            it_best = std::prev(states.end());
         }
     }
 

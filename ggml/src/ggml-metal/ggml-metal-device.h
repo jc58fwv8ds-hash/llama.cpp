@@ -337,8 +337,8 @@ struct ggml_metal_buffer_id ggml_metal_device_appl_ring(ggml_metal_device_t dev,
 void ggml_metal_appl_t32_lock(void);
 void ggml_metal_appl_t32_unlock(void);
 bool ggml_metal_appl_t32_is(const void * data);
-// converts rows x nb blocks at bid in place and registers data; false if it could not
-bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb);
+// converts rows x nb blocks at bid in place and registers data; false if it could not. type: iq2_xxs or iq2_s
+bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb, enum ggml_type type);
 
 // appllama (M5): the decode copy of a weight, repacked in 32-row tiles of word-interleaved blocks (kernel_appl_repack32),
 // made once per weight on first use (synchronously) and kept for the life of the device. metal == nil if it cannot be.

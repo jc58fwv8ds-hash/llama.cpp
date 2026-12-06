@@ -726,6 +726,14 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }
 
+// rem5 (12/06, experiment): the evicted-pool marks, see set_input_kpool
+// exported for the eviction experiment tool (scratch qevict), which declares them itself
+std::vector<uint8_t> & rem5_qsa_evicted();
+void rem5_qsa_set_evicted(const uint8_t * mask, size_t n);
+
+std::vector<uint8_t> & rem5_qsa_evicted() { static std::vector<uint8_t> v; return v; }
+void rem5_qsa_set_evicted(const uint8_t * mask, size_t n) { rem5_qsa_evicted().assign(mask, mask + n); }
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
@@ -923,9 +931,19 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
             std::fill(row + p0, row + p0 + nv, keep);
 
+            // rem5 (12/06, experiment): pools a caller marked evicted (rem5_qsa_set_evicted, local pool index of the
+            // sequence) are invisible; nothing is marked unless a caller does, so the default path is unchanged
+            uint32_t nv_live = nv;
+            if (!rem5_qsa_evicted().empty()) {
+                const auto & ev = rem5_qsa_evicted();
+                for (uint32_t j = 0; j < nv && j < ev.size(); ++j) {
+                    if (ev[j]) { row[p0 + j] = drop; --nv_live; }
+                }
+            }
+
             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
             if (gm != nullptr) {
-                const uint32_t nvc = std::min(nv, n_top);
+                const uint32_t nvc = std::min(nv_live, n_top);
                 float * grow = gm + (size_t) i*n_sel;
                 std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
                 std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);

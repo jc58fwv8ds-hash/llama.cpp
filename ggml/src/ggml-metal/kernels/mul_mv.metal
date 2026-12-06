@@ -597,6 +597,24 @@ kernel void kernel_mul_mv_q8_0_f32(
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// rem5: REM5_Q8MV_NR0 = 4 / 8 rows per threadgroup
+template<short NR0>
+kernel void kernel_mul_mv_q8_0_f32_rn(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_impl<NR0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+typedef decltype(kernel_mul_mv_q8_0_f32_rn<4>) kernel_mul_mv_q8_0_rn_t;
+template [[host_name("kernel_mul_mv_q8_0_f32_r4")]] kernel kernel_mul_mv_q8_0_rn_t kernel_mul_mv_q8_0_f32_rn<4>;
+template [[host_name("kernel_mul_mv_q8_0_f32_r8")]] kernel kernel_mul_mv_q8_0_rn_t kernel_mul_mv_q8_0_f32_rn<8>;
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >

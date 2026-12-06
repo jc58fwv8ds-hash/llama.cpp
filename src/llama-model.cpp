@@ -37,6 +37,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -2126,6 +2127,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        // the graph and the memory estimate need the requant tensors too
+        load_tensors_requant(ml);
         return true;
     }
 
@@ -2152,7 +2155,133 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    // after the data: a mapped weight gets its buffer only when it is loaded
+    load_tensors_requant(ml);
+
     return true;
+}
+
+void llama_model_base::load_tensors_requant(llama_model_loader & ml) {
+    // per type change: count, bytes before and after, seconds
+    std::map<std::pair<ggml_type, ggml_type>, std::tuple<int, size_t, size_t, double>> summary;
+    struct summary_log {
+        decltype(summary) & s;
+        const char * func;
+        ~summary_log() {
+            for (const auto & [k, v] : s) {
+                LLAMA_LOG_INFO("%s: %d weights requantized %s -> %s (%.1f -> %.1f MiB) in %.2f s\n", func, std::get<0>(v),
+                        ggml_type_name(k.first), ggml_type_name(k.second), std::get<1>(v)/1024.0/1024.0, std::get<2>(v)/1024.0/1024.0, std::get<3>(v));
+            }
+        }
+    } log_at_end { summary, __func__ };
+
+    for (const auto & rq : requant) {
+        const auto * w = ml.get_weight(rq.name.c_str());
+        GGML_ASSERT(w != nullptr && rq.slot != nullptr && rq.buft_from != nullptr && *rq.buft_from != nullptr);
+        const ggml_tensor * src = w->tensor;
+        GGML_ASSERT(ggml_n_dims(src) <= 2 && src->ne[0] % ggml_blck_size(rq.type) == 0);
+
+        const auto * src_traits = ggml_get_type_traits(src->type);
+        if (src->type != GGML_TYPE_F32 && !src_traits->to_float) {
+            throw std::runtime_error(format("cannot requantize %s from %s", rq.name.c_str(), ggml_type_name(src->type)));
+        }
+
+        // the buffer type of a weight of the same layer, the plain one of its device for CPU extra types
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type((*rq.buft_from)->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), rq.type, src->ne[0], src->ne[1]);
+        ggml_set_name(dst, rq.name.c_str());
+
+        if (ml.no_alloc) {
+            // a dummy buffer like the other weights get, memory_breakdown sizes the context
+            ggml_backend_buffer_ptr buffer { ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0) };
+            dst->buffer = buffer.get();
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buffer));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+            *rq.slot = dst;
+            continue;
+        }
+
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s buffer for %s", ggml_backend_buft_name(buft), rq.name.c_str()));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        const int64_t t_start = ggml_time_us();
+
+        // read and convert in chunks of rows, the rows of a chunk split over threads
+        const int64_t n_per_row = src->ne[0];
+        const int64_t n_rows    = src->ne[1];
+        const size_t  src_row   = ggml_row_size(src->type, n_per_row);
+        const size_t  dst_row   = ggml_row_size(rq.type,   n_per_row);
+        const int64_t chunk     = 8192;
+        const int     n_thread  = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+
+        ggml_quantize_init(rq.type);
+
+        std::vector<uint8_t> raw(chunk*src_row);
+        std::vector<uint8_t> out(chunk*dst_row);
+        std::vector<std::vector<float>> f32(n_thread);
+
+        auto & file = ml.files.at(w->idx);
+        for (int64_t r0 = 0; r0 < n_rows; r0 += chunk) {
+            const int64_t nr = std::min(chunk, n_rows - r0);
+            file->seek(w->offs + r0*src_row, SEEK_SET);
+            file->read_raw(raw.data(), nr*src_row);
+
+            std::vector<std::thread> workers;
+            const int64_t per = (nr + n_thread - 1)/n_thread;
+            for (int it = 0; it < n_thread; ++it) {
+                const int64_t a = it*per, b = std::min(nr, a + per);
+                if (a >= b) {
+                    break;
+                }
+                workers.emplace_back([&, it, a, b] {
+                    auto & tmp = f32[it];
+                    tmp.resize((b - a)*n_per_row);
+                    const uint8_t * s = raw.data() + a*src_row;
+                    if (src->type == GGML_TYPE_F32) {
+                        memcpy(tmp.data(), s, (b - a)*src_row);
+                    } else {
+                        src_traits->to_float(s, tmp.data(), (b - a)*n_per_row);
+                    }
+                    ggml_quantize_chunk(rq.type, tmp.data(), out.data() + a*dst_row, 0, b - a, n_per_row, nullptr);
+                });
+            }
+            for (auto & t : workers) {
+                t.join();
+            }
+            ggml_backend_tensor_set(dst, out.data(), r0*dst_row, nr*dst_row);
+        }
+
+        LLAMA_LOG_DEBUG("%s: %s requantized %s -> %s (%.1f -> %.1f MiB, %s) in %.2f s\n", __func__, rq.name.c_str(),
+                ggml_type_name(src->type), ggml_type_name(rq.type), ggml_nbytes(src)/1024.0/1024.0, ggml_nbytes(dst)/1024.0/1024.0,
+                ggml_backend_buft_name(buft), (ggml_time_us() - t_start)/1e6);
+
+        auto & sm = summary[{ src->type, rq.type }];
+        std::get<0>(sm) += 1;
+        std::get<1>(sm) += ggml_nbytes(src);
+        std::get<2>(sm) += ggml_nbytes(dst);
+        std::get<3>(sm) += (ggml_time_us() - t_start)/1e6;
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        *rq.slot = dst;
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

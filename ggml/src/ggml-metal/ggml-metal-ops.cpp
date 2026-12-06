@@ -1418,8 +1418,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * k = op->src[1];
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * m = op->src[3];
+    const ggml_tensor * r = op->src[4]; // optional rows of k to score
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(!r || r->type == GGML_TYPE_I32);
     GGML_ASSERT(k->type == GGML_TYPE_F32  ||
                 k->type == GGML_TYPE_F16  ||
                 k->type == GGML_TYPE_BF16 ||
@@ -1435,9 +1437,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv      =*/ (int32_t) k->ne[2],
+        /*.n_kv      =*/ (int32_t) op->ne[0],
         /*.n_batch   =*/ (int32_t) q->ne[2],
         /*.mask_ne3  =*/ (int32_t) m->ne[3],
+        /*.has_rows  =*/ r ? 1 : 0,
         /*.nb1       =*/ op->nb[1],
         /*.nb3       =*/ op->nb[3],
         /*.nbq1      =*/ q->nb[1],
@@ -1456,6 +1459,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(r ? r : op), 6);
 
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
@@ -1465,7 +1469,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,
-            (k->ne[2] + nkptg - 1)/nkptg,
+            (op->ne[0] + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
 
@@ -2897,13 +2901,19 @@ static bool appl_t32_enabled() {
     return on && appl_i8_enabled() && appl_i8_direct();
 }
 
+// REM5_T32S (G4): iq2_s weights in the T32 layout too (kernel_appl_t32*_iq2_s), default off
+static bool appl_t32_type(ggml_type t) {
+    static const bool s = [] { const char * e = rem5_getenv("REM5_T32S"); return e && strcmp(e, "0") != 0; }();
+    return t == GGML_TYPE_IQ2_XXS || (s && t == GGML_TYPE_IQ2_S);
+}
+
 static const ggml_tensor * appl_root(const ggml_tensor * t) {
     while (t->view_src) t = t->view_src;
     return t;
 }
 
 static bool appl_t32_eligible(const ggml_tensor * w) {
-    return w->type == GGML_TYPE_IQ2_XXS && w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
+    return appl_t32_type(w->type) && w->ne[0] % 256 == 0 && w->ne[1] % 32 == 0 && w->ne[2] == 1 && w->ne[3] == 1 &&
         ggml_is_contiguous(w) && w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_metal_buffer_appl_owned((ggml_metal_buffer_t) w->buffer->context);
 }
@@ -2923,17 +2933,17 @@ void ggml_metal_op_appl_t32_plan(ggml_metal_device_t dev, const ggml_cgraph * gf
                     w->buffer ? (int) ggml_metal_buffer_appl_owned((ggml_metal_buffer_t) w->buffer->context) : -1);
         }
         if (!appl_t32_eligible(w) || ggml_metal_appl_t32_is(w->data)) continue;
-        if (!ggml_metal_device_appl_t32_convert(dev, ggml_metal_get_buffer_id(w), w->data, w->ne[1], (int32_t) (w->ne[0]/256))) {
+        if (!ggml_metal_device_appl_t32_convert(dev, ggml_metal_get_buffer_id(w), w->data, w->ne[1], (int32_t) (w->ne[0]/256), w->type)) {
             GGML_LOG_WARN("rem5 T32: %s not converted\n", w->name);
         } else { n++; bytes += ggml_nbytes(w); }
     }
-    if (n > 0) fprintf(stderr, "rem5 T32: %d iq2_xxs weights (%.2f GiB) rewritten in place in %.0f ms\n", n, bytes/1073741824.0, (ggml_time_us() - t0)/1000.0);
+    if (n > 0) fprintf(stderr, "rem5 T32: %d weights (%.2f GiB) rewritten in place in %.0f ms\n", n, bytes/1073741824.0, (ggml_time_us() - t0)/1000.0);
 }
 
 static bool appl_t32_of(const ggml_tensor * op) {
     if (!appl_t32_enabled()) return false;
     const ggml_tensor * w = appl_root(op->src[0]);
-    return w->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(w->data);
+    return appl_t32_type(w->type) && ggml_metal_appl_t32_is(w->data);
 }
 
 // the view's geometry in the T32 layout: src0 buffer id at its first tile, and the arguments
@@ -2941,9 +2951,9 @@ static ggml_metal_buffer_id appl_t32_args(const ggml_tensor * op, ggml_metal_kar
     const ggml_tensor * v = op->src[0], * w = appl_root(v);
     const size_t nb01 = w->nb[1];
     const size_t off  = (size_t) ((const char *) v->data - (const char *) w->data);
-    const size_t row0 = off / nb01, boff = off % nb01;
-    GGML_ASSERT(v->nb[1] == nb01 && row0 % 32 == 0 && boff % 66 == 0 && v->ne[0] % 256 == 0 && "rem5 T32: unsupported view");
-    a.K = (int32_t) v->ne[0]; a.M = (int32_t) v->ne[1]; a.N = (int32_t) op->src[1]->ne[1]; a.b0 = (int32_t) (boff/66);
+    const size_t row0 = off / nb01, boff = off % nb01, bs = ggml_type_size(w->type);
+    GGML_ASSERT(v->nb[1] == nb01 && row0 % 32 == 0 && boff % bs == 0 && v->ne[0] % 256 == 0 && "rem5 T32: unsupported view");
+    a.K = (int32_t) v->ne[0]; a.M = (int32_t) v->ne[1]; a.N = (int32_t) op->src[1]->ne[1]; a.b0 = (int32_t) (boff/bs);
     a.tile_bytes = 32*nb01; a.nb11 = op->src[1]->nb[1]; a.nb1 = op->nb[1];
     ggml_metal_buffer_id bid = ggml_metal_get_buffer_id(w);
     bid.offs += row0*nb01;   // = (row0/32) tiles
@@ -2952,7 +2962,7 @@ static ggml_metal_buffer_id appl_t32_args(const ggml_tensor * op, ggml_metal_kar
 
 size_t ggml_metal_op_mul_mat_extra_appl(const ggml_tensor * op) {
     if (op->op == GGML_OP_MUL_MAT && (appl_mm16_applies(op, true) || (appl_rp_applies(op, true, true) && op->src[1]->ne[1] > 1) ||
-            (appl_t32_enabled() && op->src[0]->type == GGML_TYPE_IQ2_XXS && op->src[1]->ne[1] >= 3 && op->src[1]->ne[1] <= 64)))
+            (appl_t32_enabled() && appl_t32_type(op->src[0]->type) && op->src[1]->ne[1] >= 3 && op->src[1]->ne[1] <= 64)))
         return GGML_PAD(64*op->src[0]->ne[0]*sizeof(uint16_t), 16);   // up to 64 tokens as half
     if (!appl_i8_applies(op)) return 0;
     const int64_t K = op->src[0]->ne[0], M = op->src[0]->ne[1], N = op->src[1]->ne[1];
@@ -3058,11 +3068,13 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_kargs_appl_t32 a;
     const ggml_metal_buffer_id bid_w = appl_t32_args(op, a);
     const int N = a.N;
+    const bool is_s = appl_root(op->src[0])->type == GGML_TYPE_IQ2_S;
+    const size_t grid_bytes = is_s ? 1024*8 : 256*8 + 128;   // the grid (and iq2_xxs sign) tables in threadgroup memory
     ggml_metal_encoder_t enc = ctx->enc;
     char name[128];
     if (N <= 2) {
         static const int nsg = [] { const char * e = rem5_getenv("REM5_T32_MV_NSG"); return e ? atoi(e) : 4; }();
-        snprintf(name, sizeof(name), "kernel_appl_t32mv_iq2_xxs_%d_%d", nsg, N);
+        snprintf(name, sizeof(name), "kernel_appl_t32mv_%s_%d_%d", is_s ? "iq2_s" : "iq2_xxs", nsg, N);
         auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
         if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
         ggml_metal_encoder_set_pipeline(enc, p);
@@ -3070,7 +3082,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
         ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
-        ggml_metal_encoder_set_threadgroup_memory_size(enc, 256*8 + 128 + (size_t) (nsg - 1)*N*32*sizeof(float) + 16, 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, grid_bytes + (size_t) (nsg - 1)*N*32*sizeof(float) + 16, 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (a.M + 31)/32, 1, 1, nsg*32, 1, 1);
         return 1;
     }
@@ -3082,7 +3094,7 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     // APPLLAMA_T32I8_SKIP: weight-name substrings kept on the half path (comma separated), e.g. "ffn_down"
     static const std::string skip = [] { const char * e = rem5_getenv("REM5_T32I8_SKIP"); return std::string(e ? e : ""); }();
     // up to 32 tokens: the 64-token kernel runs out of registers (126 + 240 bytes of stack) and loses 8% (33..64 stay half)
-    bool i8_here = i8 && N <= 32;
+    bool i8_here = i8 && N <= 32 && !is_s;
     if (i8_here && !skip.empty()) {
         size_t p0 = 0;
         while (p0 <= skip.size()) {
@@ -3134,7 +3146,8 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     static const bool mo = [] { const char * e = rem5_getenv("REM5_T32MO"); return e && strcmp(e, "0") != 0; }();
     // REM5_T32RC (G4): the decoded weights as the right input's cooperative tensor (no threadgroup stage)
     static const bool rc = [] { const char * e = rem5_getenv("REM5_T32RC"); return e && strcmp(e, "0") != 0; }();
-    snprintf(name, sizeof(name), (mx && rc) ? "kernel_rem5_t32rc_iq2_xxs_4_r%d" : (mx && mo) ? "kernel_rem5_t32mo_iq2_xxs_4_r%d" : mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
+    if (is_s) snprintf(name, sizeof(name), "kernel_appl_t32mx_iq2_s_4_r%d", N <= 8 ? 0 : NR);   // iq2_s: t32mx only
+    else snprintf(name, sizeof(name), (mx && rc) ? "kernel_rem5_t32rc_iq2_xxs_4_r%d" : (mx && mo) ? "kernel_rem5_t32mo_iq2_xxs_4_r%d" : mx ? "kernel_appl_t32mx_iq2_xxs_4_r%d" : "kernel_appl_t32mm_iq2_xxs_4_r%d", N <= 8 ? 0 : NR);
     auto p = ggml_metal_library_get_pipeline(ctx->lib, name);
     if (!p.pipeline) p = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     ggml_metal_buffer_id bid_xh = ggml_metal_get_buffer_id(op);
@@ -3145,7 +3158,8 @@ static int appl_t32(ggml_metal_op_t ctx, const ggml_tensor * op) {
     ggml_metal_encoder_set_buffer  (enc, bid_xh, 2);
     ggml_metal_encoder_dispatch_threadgroups(enc, (a.K/4 + 255)/256, 16*NR, 1, 256, 1, 1);
     ggml_metal_encoder_memory_barrier(enc);
-    const size_t smem = std::max((size_t) (mx && mo ? 2 : 1)*4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) + 256*8 + 128;
+    const size_t smem = is_s ? std::max(grid_bytes + 4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) :   // kernel_appl_t32mx_iq2_s reduces from offset 0
+        std::max((size_t) (mx && mo ? 2 : 1)*4*32*32*sizeof(uint16_t), (size_t) 4*16*NR*32*sizeof(float)) + 256*8 + 128;
     ggml_metal_encoder_set_pipeline(enc, p);
     ggml_metal_encoder_set_bytes   (enc, &a, sizeof(a), 0);
     ggml_metal_encoder_set_buffer  (enc, bid_w, 1);
@@ -3423,7 +3437,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_memory_barrier(enc);   // ggml's concurrency tracking does not see the cache
             }
             const bool t32 = appl_t32_of(op);
-            if (t32) snprintf(name, sizeof(name), "kernel_appl_quant_w_iq2_xxs_t32");
+            if (t32) snprintf(name, sizeof(name), "kernel_appl_quant_w_%s_t32", ggml_type_name(appl_root(op->src[0])->type));
             else     snprintf(name, sizeof(name), "kernel_appl_quant_w_%s", ggml_type_name(op->src[0]->type));
             auto p_qw = ggml_metal_library_get_pipeline(lib, name);
             if (!p_qw.pipeline) p_qw = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -3989,6 +4003,15 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     // K/V row lists are handled by the dense kernels, not by the sparse path
     if (op->src[5] != nullptr) {
         return 0;
+    }
+
+    // rem5 (REM5_FA_SPARSE_MAXQ=N, default 8, 0 = no cap): above N query rows the dense kernels (which share K/V across
+    // queries) run instead
+    {
+        static const int max_q = [] { const char * e = rem5_getenv("REM5_FA_SPARSE_MAXQ"); return e ? atoi(e) : 8; }();
+        if (max_q > 0 && op->src[0]->ne[1] > max_q) {
+            return 0;
+        }
     }
 
     int32_t n_kv_max = 0;

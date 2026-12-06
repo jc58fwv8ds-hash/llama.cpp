@@ -5,7 +5,9 @@
 #include "ggml-metal-tuning.h"
 
 #include "ggml-impl.h"
+#include "rem5-env.h"
 
+#include <algorithm>
 #include <cassert>
 #include <memory>
 #include <string>
@@ -1097,7 +1099,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                // rem5 (Qwen4 phase 2): REM5_Q8MV_NR0 = rows per threadgroup (4 or 8, default 2);
+                // REM5_Q8MV_NSG = simdgroups per threadgroup (1..4); default -1 = fewest that cover K (one simdgroup takes 8 blocks),
+                // bit-identical to 4 (the idle simdgroups only added 0); 0 = the old fixed 4
+                static const int q8_nr0 = [] { const char * e = rem5_getenv("REM5_Q8MV_NR0"); const int v = e ? atoi(e) : 0; return v == 4 || v == 8 ? v : 0; }();
+                static const int q8_nsg = [] { const char * e = rem5_getenv("REM5_Q8MV_NSG"); return e ? atoi(e) : -1; }();
+                if (q8_nr0 && ne01 % q8_nr0 == 0) {   // the kernel reads all nr0 rows, so only whole groups
+                    nr0 = q8_nr0;
+                    suffix = q8_nr0 == 4 ? "_r4" : "_r8";
+                }
+                if (q8_nsg >= 1 && q8_nsg <= 4) {
+                    nsg = q8_nsg;
+                } else if (q8_nsg == -1) {
+                    nsg = std::min(N_SG_Q8_0, std::max(1, (ne00/32 + 7)/8));
+                }
+                smem = 32*sizeof(float)*nr0;
             } break;
         case GGML_TYPE_MXFP4:
             {

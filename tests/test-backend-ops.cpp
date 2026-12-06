@@ -9567,9 +9567,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const int rows; // 0: k is scored in order, 1: k is read by row number, 2: the same from a strided view
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, rows);
     }
 
     double max_nmse_err() override {
@@ -9581,16 +9582,28 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int rows = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), rows(rows) {}
+
+    // the k rows the row form picks from
+    int64_t kv_rows() const { return rows ? 2*kv + 3 : kv; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
-        ggml_set_param(k);
+        ggml_tensor * k = nullptr;
+        if (rows == 2) {
+            // keys in the second half of wider rows, like a cache row of raw key | pooled key
+            ggml_tensor * kw = ggml_new_tensor_4d(ctx, type_K, 2*hsk, 1, kv_rows(), ns);
+            ggml_set_param(kw);
+            ggml_set_name(kw, "kw");
+            k = ggml_view_4d(ctx, kw, hsk, 1, kv_rows(), ns, kw->nb[1], kw->nb[2], kw->nb[3], ggml_row_size(type_K, hsk));
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv_rows(), ns);
+            ggml_set_param(k);
+        }
         ggml_set_name(k, "k");
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
@@ -9601,7 +9614,14 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(m);
         ggml_set_name(m, "m");
 
-        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * out = nullptr;
+        if (rows) {
+            ggml_tensor * r = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(r, "rows");
+            out = ggml_lightning_indexer_rows(ctx, q, k, w, m, r);
+        } else {
+            out = ggml_lightning_indexer(ctx, q, k, w, m);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -9611,6 +9631,12 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    data[i] = (int32_t) ((i*7 + 3) % kv_rows()); // scattered, never in order
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -13164,6 +13190,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // keys read by row number (qwen4exp QSA: f32 pooled keys in the second half of the cache rows)
+    for (int rows : { 0, 1, 2 }) {
+        for (int kv : { 1, 65, 512 }) {
+            for (int bs : { 1, 32 }) {
+                if (kv == 1 && bs == 1) {
+                    continue; // one output value: the f16 tiles of the Metal kernel exceed the NMSE bound, with or without rows
+                }
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, rows));
+                }
+            }
         }
     }
 

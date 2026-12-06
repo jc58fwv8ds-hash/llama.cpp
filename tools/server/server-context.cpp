@@ -376,6 +376,8 @@ struct server_slot {
             return false;
         }
 
+        prompt_cache.persist(*cur);
+
         return true;
     }
 
@@ -1026,6 +1028,46 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+#if defined(_WIN32)
+#define rem5_environ _environ
+#else
+extern char ** environ;
+#define rem5_environ environ
+#endif
+
+// rem5: the REM5_ settings in the environment (the old APPLLAMA_ names count as REM5_ ones), sorted,
+// without the ones that only log or debug
+static std::string rem5_settings_fingerprint() {
+    std::map<std::string, std::string> kv;
+    for (char ** e = rem5_environ; e && *e; ++e) {
+        std::string s = *e;
+        const size_t eq = s.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        std::string name = s.substr(0, eq);
+        if (name.rfind("APPLLAMA_", 0) == 0) {
+            name = "REM5_" + name.substr(9);
+            if (kv.count(name)) {
+                continue; // a REM5_ name wins over its old name
+            }
+        } else if (name.rfind("REM5_", 0) != 0) {
+            continue;
+        }
+        if (name.find("LOG") != std::string::npos || name.find("DEBUG") != std::string::npos || name.find("DUMP") != std::string::npos) {
+            continue;
+        }
+        if (s.rfind("REM5_", 0) == 0 || !kv.count(name)) {
+            kv[name] = s.substr(eq + 1);
+        }
+    }
+    std::string res = "rem5:";
+    for (const auto & [k, v] : kv) {
+        res += k + "=" + v + ";";
+    }
+    return res;
+}
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -1613,7 +1655,25 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            // rem5: the SSD tier, for the entries of this model and cache layout only
+            if (!params_base.cache_disk_path.empty()) {
+                char desc[256];
+                llama_model_desc(model_tgt, desc, sizeof(desc));
+                // the build and the rem5 settings decide the numbers in a saved state (ANE use, kernel choices,
+                // requantized weights), so an entry is only read back under the same ones
+                const std::string fingerprint = string_format("%s|%s|%llu|%llu|k=%s|v=%s|draft=%d|build=%s|%s",
+                        std::filesystem::path(params_base.model.path).filename().string().c_str(), desc,
+                        (unsigned long long) llama_model_size(model_tgt), (unsigned long long) llama_model_n_params(model_tgt),
+                        ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                        ctx_dft != nullptr ? 1 : 0, llama_build_info(), rem5_settings_fingerprint().c_str());
+                prompt_cache->disk = std::make_unique<server_prompt_disk>(params_base.cache_disk_path,
+                        1024ull*1024ull*(size_t) std::max(0, params_base.cache_disk_mib), params_base.cache_disk_min, fingerprint);
+            }
         } else {
+            if (!params_base.cache_disk_path.empty()) {
+                SRV_WRN("%s", "--cache-disk requires the prompt cache (--cache-ram), disk cache disabled\n");
+            }
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
@@ -4544,6 +4604,13 @@ private:
                             }
                         }
 
+                        // rem5: break at every multiple of checkpoint_every, for a checkpoint there
+                        if (do_checkpoint && params_base.checkpoint_every > 0 &&
+                                slot.prompt.n_tokens() % params_base.checkpoint_every == 0 &&
+                                slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
@@ -4576,6 +4643,10 @@ private:
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
+                    // rem5: the batch starts at a multiple of checkpoint_every
+                    const bool is_interval = params_base.checkpoint_every > 0 && n_tokens_start > 0 &&
+                            n_tokens_start % params_base.checkpoint_every == 0;
+
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
@@ -4592,7 +4663,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !is_interval) {
                             do_checkpoint = false;
                         }
                     }
@@ -4612,7 +4683,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || is_interval ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

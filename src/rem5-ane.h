@@ -14,12 +14,15 @@ struct ane_ffn;
 // nullptr when the Neural Engine client cannot be used here (the GPU path then runs alone).
 ane_ffn * ane_ffn_create(int n_embd, int n_ff, int channels, int n_layer);
 void      ane_ffn_free(ane_ffn * a);
+// rem5 (12/06): a plain matmul y[R, n_out] = x[R, n_in] W^T on the same start/join machinery (set_layer's gate is W)
+ane_ffn * ane_lin_create(int n_in, int n_out, int n_layer);
 
 // int8 rows of the slice of one layer, from F32 rows: gate/up [channels][n_embd], down [n_embd][channels].
 bool ane_ffn_set_layer(ane_ffn * a, int il, const float * gate, const float * up, const float * down);
 bool ane_ffn_ready(const ane_ffn * a);
 // const mode: the one row count its programs take (0: weights as inputs, any bucket)
 int ane_ffn_const_rows(void);
+void ane_set_default_const_rows(int rows);   // the program row count when REM5_HALVES is unset (default 1024)
 int ane_ffn_const_rows2(void);   // the second, smaller program row count (REM5_ANE_ROWS2), 0 if none
 bool ane_ffn_has_rows2(const ane_ffn * a, int il);   // layer il has a 256-row program
 bool ane_ffn_has_layer(const ane_ffn * a, int il);

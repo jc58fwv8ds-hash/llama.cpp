@@ -120,6 +120,38 @@ ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int
     return a;
 }
 
+// rem5 (12/06): a linear slice: per layer the [row0, row0+n_out) x [col0, col0+n_in) block of W ([out, in]) as a plain
+// matmul on the Neural Engine, keyed by its own model_key (one per site)
+ane_ffn * ane_lin_for_model(const void * model_key, int n_in, int n_out, int n_layer, const std::vector<lin_slice> & layers) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    model_ane & m = g_models[model_key];
+    if (m.tried) return m.a;
+    for (const auto & t : layers) if (t.w && t.w->buffer && !t.w->data) return nullptr;
+    m.tried = true;
+    ane_ffn * a = ane_lin_create(n_in, n_out, n_layer);
+    if (!a) return nullptr;
+    std::vector<float> w((size_t) n_out * n_in);
+    int n_set = 0;
+    for (int il = 0; il < n_layer; il++) {
+        const lin_slice & t = layers[il];
+        if (!t.w || !t.w->data || !t.w->buffer) continue;
+        dequant_rows(t.w, t.row0, n_out, t.col0, n_in, w.data());
+        ane_ffn_set_layer(a, il, w.data(), nullptr, nullptr);
+        n_set++;
+    }
+    if (!n_set || !ane_ffn_ready(a)) { fprintf(stderr, "rem5 ANE lin: programs did not load\n"); ane_ffn_free(a); return nullptr; }
+    fprintf(stderr, "rem5 ANE lin: %d x %d on the Neural Engine, %d layers\n", n_out, n_in, n_set);
+#ifdef REM5_ANE_METAL
+    if (ane_ffn_metal_init(a)) ggml_metal_appl_set_custom_hook(metal_hook);
+#endif
+    m.a = a;
+    m.uds.resize(2*n_layer);
+    for (int il = 0; il < n_layer; il++) { m.uds[il] = { a, il, 0 }; m.uds[n_layer + il] = { a, il, 1 }; }
+    m.have.resize(n_layer);
+    for (int il = 0; il < n_layer; il++) m.have[il] = ane_ffn_has_layer(a, il);
+    return a;
+}
+
 bool ane_layer_has_rows2(const void * model_key, int il) {
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_models.find(model_key);

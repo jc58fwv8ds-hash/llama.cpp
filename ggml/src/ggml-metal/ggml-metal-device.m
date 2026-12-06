@@ -1510,7 +1510,7 @@ bool ggml_metal_appl_t32_is(const void * data) {
     return r;
 }
 
-bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb) {
+bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_metal_buffer_id bid, const void * data, int64_t rows, int32_t nb, enum ggml_type type) {
     static id<MTLCommandQueue> queue = nil;   // its own queue, as ggml_metal_device_appl_repacked
     static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = [dev->mtl_device newCommandQueue]; });
@@ -1523,10 +1523,11 @@ bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_met
         id<MTLCommandBuffer> drain = [dev->mtl_queue commandBuffer];
         [drain commit];
         [drain waitUntilCompleted];
-        const size_t bytes = (size_t) rows * nb * 66;
+        const size_t bytes = (size_t) rows * nb * ggml_type_size(type);
         id<MTLBuffer> tmp = [dev->mtl_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-        struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, "kernel_appl_t32_pack_iq2_xxs");
-        if (!p.pipeline) p = ggml_metal_library_compile_pipeline(dev->library, "kernel_appl_t32_pack_iq2_xxs", "kernel_appl_t32_pack_iq2_xxs", nil);
+        const char * pname = type == GGML_TYPE_IQ2_S ? "kernel_appl_t32_pack_iq2_s" : "kernel_appl_t32_pack_iq2_xxs";
+        struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, pname);
+        if (!p.pipeline) p = ggml_metal_library_compile_pipeline(dev->library, pname, pname, nil);
         if (tmp != nil && p.pipeline) {
             int32_t a[2] = { (int32_t) rows, nb };
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1554,8 +1555,28 @@ bool ggml_metal_device_appl_t32_convert(ggml_metal_device_t dev, struct ggml_met
     return ok;
 }
 
-// T32 bytes of a whole iq2_xxs tensor -> the original bytes [offset, offset + size)
-static void appl_t32_unpack_range(const uint8_t * t32, int64_t rows, int64_t nb, uint8_t * out, size_t offset, size_t size) {
+// the byte of a T32 iq2_s tile block that holds byte j of row l's original block (see kernel_appl_t32_pack_iq2_s)
+static size_t appl_t32s_pos(int l, size_t j) {
+    if (j < 2)  return 2560 + l*2 + j;
+    if (j < 34) return ((j - 2)/4)*256 + l*8 + (j - 2)%4;
+    if (j < 66) return ((j - 34)/4)*256 + l*8 + 4 + (j - 34)%4;
+    if (j < 74) return 2048 + (j - 66)*64 + l*2;
+    return 2048 + (j - 74)*64 + l*2 + 1;
+}
+
+// T32 bytes of a whole iq2_xxs or iq2_s tensor -> the original bytes [offset, offset + size)
+static void appl_t32_unpack_range(const uint8_t * t32, int64_t rows, int64_t nb, enum ggml_type type, uint8_t * out, size_t offset, size_t size) {
+    if (type == GGML_TYPE_IQ2_S) {
+        const size_t rowb = (size_t) nb * 82;
+        for (size_t o = offset; o < offset + size; o++) {
+            const int64_t r = (int64_t) (o / rowb);
+            const size_t  w = o % rowb;
+            const uint8_t * tb = t32 + ((size_t) (r/32)*nb + w/82)*2624;
+            out[o - offset] = tb[appl_t32s_pos((int) (r % 32), w % 82)];
+        }
+        GGML_UNUSED(rows);
+        return;
+    }
     const size_t rowb = (size_t) nb * 66;
     for (size_t o = offset; o < offset + size; ) {
         const int64_t r = (int64_t) (o / rowb);
@@ -2547,7 +2568,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    if (tensor->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(tensor->data)) {
+    if ((tensor->type == GGML_TYPE_IQ2_XXS || tensor->type == GGML_TYPE_IQ2_S) && ggml_metal_appl_t32_is(tensor->data)) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "rem5 T32: partial write of a converted weight");
         appl_t32_init();
         [g_appl_t32_lock lock];
@@ -2612,14 +2633,14 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
 static void ggml_metal_buffer_get_tensor_raw(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
 
 void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS || tensor->type == GGML_TYPE_IQ2_S) {
         // appllama T32: a converted weight is read back in its original layout
         ggml_metal_appl_t32_lock();
         if (ggml_metal_appl_t32_is(tensor->data)) {
             const size_t all = ggml_nbytes(tensor);
             uint8_t * raw = (uint8_t *) malloc(all);
             ggml_metal_buffer_get_tensor_raw(buf, tensor, raw, 0, all);
-            appl_t32_unpack_range(raw, tensor->ne[1], tensor->ne[0]/256, (uint8_t *) data, offset, size);
+            appl_t32_unpack_range(raw, tensor->ne[1], tensor->ne[0]/256, tensor->type, (uint8_t *) data, offset, size);
             free(raw);
             ggml_metal_appl_t32_unlock();
             return;
@@ -2701,7 +2722,7 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     for (size_t i = 0; i < n_tensors; i++) {
-        if (tensors[i]->type == GGML_TYPE_IQ2_XXS && ggml_metal_appl_t32_is(tensors[i]->data)) {
+        if ((tensors[i]->type == GGML_TYPE_IQ2_XXS || tensors[i]->type == GGML_TYPE_IQ2_S) && ggml_metal_appl_t32_is(tensors[i]->data)) {
             for (size_t k = 0; k < n_tensors; k++) if (sizes[k]) ggml_metal_buffer_set_tensor(buf, tensors[k], data[k], offsets[k], sizes[k]);
             return;
         }

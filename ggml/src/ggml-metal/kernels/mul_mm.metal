@@ -2465,6 +2465,230 @@ kernel void kernel_appl_quant_w_iq2_xxs_t32(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// rem5 G4: iq2_s in the T32 layout too (REM5_T32S=1). One tile block (32 rows, 2624 bytes = 32 original blocks of 82):
+//   [ib*256 + l*8]       uint2: 4 grid low bytes, 4 sign bytes of sub-block ib, row l
+//   [2048 + ib*64 + l*2] qh[ib] | scales[ib] << 8
+//   [2560 + l*2]         d
+kernel void kernel_appl_t32_pack_iq2_s(
+        constant int2 & a,                                // rows, blocks per row
+        device const uchar * src,
+        device       uchar * dst,
+        uint gid [[thread_position_in_grid]]) {
+    const int M = a.x, nb = a.y;
+    const int row = gid % M, b = gid / M;
+    if (b >= nb) return;
+    device const uchar * sb = src + ((size_t) row*nb + b)*82;
+    device uchar * tb = dst + ((size_t)(row/32)*nb + b)*2624;
+    const int l = row % 32;
+    FOR_UNROLL (short i = 0; i < 8; i++) {
+        *((device uint2 *)(tb + i*256 + l*8)) = uint2(
+            sb[ 2 + i*4] | (sb[ 3 + i*4] << 8) | (sb[ 4 + i*4] << 16) | ((uint) sb[ 5 + i*4] << 24),
+            sb[34 + i*4] | (sb[35 + i*4] << 8) | (sb[36 + i*4] << 16) | ((uint) sb[37 + i*4] << 24));
+        tb[2048 + i*64 + l*2] = sb[66 + i]; tb[2048 + i*64 + l*2 + 1] = sb[74 + i];
+    }
+    tb[2560 + l*2] = sb[0]; tb[2560 + l*2 + 1] = sb[1];
+}
+
+static inline uint2 appl_t32s_q(device const uchar * tile, int b, int ib, int l) {
+    return *((device const uint2 *)(tile + (size_t) b*2624 + ib*256 + l*8));
+}
+static inline ushort appl_t32s_h(device const uchar * tile, int b, int ib, int l) {
+    return *((device const ushort *)(tile + (size_t) b*2624 + 2048 + ib*64 + l*2));
+}
+static inline half appl_t32s_d(device const uchar * tile, int b, int l) {
+    return *((device const half *)(tile + (size_t) b*2624 + 2560 + l*2));
+}
+
+// as kernel_appl_t32mv_iq2_xxs; the 1024-entry grid (8 KiB) in threadgroup memory
+template<int NSG, int NT>
+kernel void kernel_appl_t32mv_iq2_s(
+        constant ggml_metal_kargs_appl_t32 & a,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    threadgroup uint64_t * sgr = (threadgroup uint64_t *) shmem;
+    threadgroup float    * red = (threadgroup float *)(shmem + 1024*8);
+    for (int i = sgitg*32 + lane; i < 1024; i += NSG*32) sgr[i] = iq2s_grid[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uchar * tile = (device const uchar *) src0 + (size_t) tgpig.x*a.tile_bytes;
+    const int nsteps = a.K/32;
+    const int sA = sgitg*nsteps/NSG, sB = (sgitg + 1)*nsteps/NSG;
+    float sum[NT];
+    FOR_UNROLL (short t = 0; t < NT; t++) sum[t] = 0.0f;
+    uint2 qn = 0; ushort hn = 0; half dn = 0;
+    if (sA < sB) { qn = appl_t32s_q(tile, a.b0 + sA/8, sA % 8, lane); hn = appl_t32s_h(tile, a.b0 + sA/8, sA % 8, lane); dn = appl_t32s_d(tile, a.b0 + sA/8, lane); }
+    for (int s = sA; s < sB; s++) {
+        const uint2 q = qn; const ushort h = hn; const half db = dn;
+        if (s + 1 < sB) { qn = appl_t32s_q(tile, a.b0 + (s + 1)/8, (s + 1) % 8, lane); hn = appl_t32s_h(tile, a.b0 + (s + 1)/8, (s + 1) % 8, lane); dn = appl_t32s_d(tile, a.b0 + (s + 1)/8, lane); }
+        float part[2][NT];
+        FOR_UNROLL (short t = 0; t < NT; t++) { part[0][t] = 0.0f; part[1][t] = 0.0f; }
+        FOR_UNROLL (short l = 0; l < 4; l++) {
+            const uint64_t g = sgr[((q.x >> 8*l) & 0xFF) | ((h << (8 - 2*l)) & 0x300)];
+            const uint sg = (q.y >> 8*l) & 0xFF;
+            const uchar4 g0 = as_type<uchar4>((uint) g), g1 = as_type<uchar4>((uint)(g >> 32));
+            const float4 w0 = float4(g0) * select(float4(1.0f), float4(-1.0f), bool4(sg & 1, sg & 2, sg & 4, sg & 8));
+            const float4 w1 = float4(g1) * select(float4(1.0f), float4(-1.0f), bool4(sg & 16, sg & 32, sg & 64, sg & 128));
+            FOR_UNROLL (short t = 0; t < NT; t++) {
+                device const float4 * y = (device const float4 *)(src1 + t*a.nb11) + s*8 + 2*l;
+                part[l/2][t] += dot(w0, y[0]) + dot(w1, y[1]);
+            }
+        }
+        const float d0 = (float) db * (0.5f + ((h >> 8) & 0xF)), d1 = (float) db * (0.5f + (h >> 12));
+        FOR_UNROLL (short t = 0; t < NT; t++) sum[t] += d0 * part[0][t] + d1 * part[1][t];
+    }
+    if (NSG > 1) {
+        if (sgitg > 0) FOR_UNROLL (short t = 0; t < NT; t++) red[((sgitg - 1)*NT + t)*32 + lane] = sum[t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) return;
+        for (int g = 0; g < NSG - 1; g++) FOR_UNROLL (short t = 0; t < NT; t++) sum[t] += red[(g*NT + t)*32 + lane];
+    }
+    const int row = tgpig.x*32 + lane;
+    if (row < a.M) FOR_UNROLL (short t = 0; t < NT; t++) if (t < a.N) ((device float *)(dst + t*a.nb1))[row] = sum[t] * 0.25f;
+}
+#define APPL_T32MV_S(NSG, NT) template [[host_name("kernel_appl_t32mv_iq2_s_" #NSG "_" #NT)]] kernel void kernel_appl_t32mv_iq2_s<NSG, NT>( \
+    constant ggml_metal_kargs_appl_t32 &, device const char *, device const char *, device char *, threadgroup char *, uint3, ushort, ushort);
+APPL_T32MV_S(2, 1) APPL_T32MV_S(4, 1) APPL_T32MV_S(8, 1) APPL_T32MV_S(2, 2) APPL_T32MV_S(4, 2) APPL_T32MV_S(8, 2)
+
+// as kernel_appl_t32mx_iq2_xxs (3..64 tokens); the grid takes the first 8 KiB, the stages follow, the reduction reuses all
+template<int NSG, int NR>
+kernel void kernel_appl_t32mx_iq2_s(
+        constant ggml_metal_kargs_appl_t32 & a,
+        device const char  * srcA,
+        device const half  * xh,
+        device       char  * dst,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr int R = NR == 0 ? 8 : 16*NR, C = 32, KS = 32;
+    const int K = a.K, M = a.M, N = a.N;
+    const int c0 = tgpig.x*C;
+    threadgroup uint64_t * sgr = (threadgroup uint64_t *) shmem;
+    threadgroup half     * st  = (threadgroup half *)(shmem + 1024*8) + sgitg*C*KS;
+    for (int i = sgitg*32 + lane; i < 1024; i += NSG*32) sgr[i] = iq2s_grid[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto in = tensor((device half *) xh, dextents<int32_t, 2>(K, R), array<int32_t, 2>({1, K}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> sT(st, dextents<int32_t, 2>(KS, C), array<int32_t, 2>({1, KS}));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(R, C, KS, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = in.template slice<KS, R>(0, 0);
+    auto b0 = sT.template slice<KS, C>(0, 0);
+    auto ct = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    constexpr int CAPN = NR == 0 ? 16 : 16*NR;
+    float acc[CAPN];
+    FOR_UNROLL (short e = 0; e < CAPN; e++) acc[e] = 0.0f;
+
+    device const uchar * tile = (device const uchar *) srcA + (size_t) tgpig.x*a.tile_bytes;
+    const int nsteps = K / KS;
+    const int sA = sgitg*nsteps/NSG, sB = (sgitg + 1)*nsteps/NSG;
+    uint2 qn = 0; ushort hn = 0; half dn = 0;
+    if (sA < sB) { qn = appl_t32s_q(tile, a.b0 + sA/8, sA % 8, lane); hn = appl_t32s_h(tile, a.b0 + sA/8, sA % 8, lane); dn = appl_t32s_d(tile, a.b0 + sA/8, lane); }
+    for (int s = sA; s < sB; s++) {
+        const uint2 q = qn; const ushort h = hn; const half dc = dn;
+        if (s + 1 < sB) { qn = appl_t32s_q(tile, a.b0 + (s + 1)/8, (s + 1) % 8, lane); hn = appl_t32s_h(tile, a.b0 + (s + 1)/8, (s + 1) % 8, lane); dn = appl_t32s_d(tile, a.b0 + (s + 1)/8, lane); }
+        const float dh[2] = { (float) dc * (0.5f + ((h >> 8) & 0xF)) * 0.25f, (float) dc * (0.5f + (h >> 12)) * 0.25f };
+        threadgroup half4 * buf = (threadgroup half4 *)(st + lane*KS);
+        FOR_UNROLL (short l = 0; l < 4; l++) {
+            const uint64_t g = sgr[((q.x >> 8*l) & 0xFF) | ((h << (8 - 2*l)) & 0x300)];
+            const uint sg = (q.y >> 8*l) & 0xFF;
+            const uchar4 g0 = as_type<uchar4>((uint) g), g1 = as_type<uchar4>((uint)(g >> 32));
+            const half4 s0v = select(half4(1.0h), half4(-1.0h), bool4(sg & 1, sg & 2, sg & 4, sg & 8));
+            const half4 s1v = select(half4(1.0h), half4(-1.0h), bool4(sg & 16, sg & 32, sg & 64, sg & 128));
+            buf[2*l + 0] = (half4)(dh[l/2] * float4(g0)) * s0v;
+            buf[2*l + 1] = (half4)(dh[l/2] * float4(g1)) * s1v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto x = in.template slice<KS, R>(s*KS, 0);
+        op.run(x, b0, ct);
+        FOR_UNROLL (short e = 0; e < CAPN; e++) if (e < ct.get_capacity()) acc[e] += ct[e];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float * red = (threadgroup float *) shmem;
+    if (NSG > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) FOR_UNROLL (short e = 0; e < CAPN; e++) red[((sgitg - 1)*CAPN + e)*32 + lane] = acc[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg > 0) return;
+        for (int g = 0; g < NSG - 1; g++) FOR_UNROLL (short e = 0; e < CAPN; e++) acc[e] += red[(g*CAPN + e)*32 + lane];
+    }
+    FOR_UNROLL (short e = 0; e < CAPN; e++) {
+        if (e >= ct.get_capacity() || !ct.is_valid_element(e)) continue;
+        auto i = ct.get_multidimensional_index(e);
+        const int m = c0 + i[0], n = i[1];
+        if (n < N && m < M) ((device float *)(dst + (size_t) n*a.nb1))[m] = acc[e];
+    }
+}
+#define APPL_T32MX_S(NSG, NR) template [[host_name("kernel_appl_t32mx_iq2_s_" #NSG "_r" #NR)]] kernel void kernel_appl_t32mx_iq2_s<NSG, NR>( \
+    constant ggml_metal_kargs_appl_t32 &, device const char *, device const half *, device char *, threadgroup char *, uint3, ushort, ushort);
+APPL_T32MX_S(4, 0) APPL_T32MX_S(4, 1) APPL_T32MX_S(4, 2) APPL_T32MX_S(4, 4)
+
+// prompt reading: the same dequantization as dequantize_iq2_s, so the same int8 weights
+static inline void appl_t32s_deq16(device const uchar * tile, int b, short il16, int l, thread float4x4 & reg) {
+    const float d = appl_t32s_d(tile, b, l);
+    const int ib32 = il16/2; const short il = il16%2;
+    const uint2 q = appl_t32s_q(tile, b, ib32, l);
+    const ushort h = appl_t32s_h(tile, b, ib32, l);
+    const uint8_t qh = (h & 0xFF) >> 4*il;
+    const float dl = d * (0.5f + ((h >> (8 + 4*il)) & 0xf)) * 0.25f;
+    const uint8_t s0 = (q.y >> 16*il) & 0xFF, s1 = (q.y >> (16*il + 8)) & 0xFF;
+    constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (((q.x >> 16*il) & 0xFF) | ((qh << 8) & 0x300)));
+    constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (((q.x >> (16*il + 8)) & 0xFF) | ((qh << 6) & 0x300)));
+    for (int i = 0; i < 8; ++i) {
+        reg[i/4+0][i%4] = dl * grid1[i] * select(1, -1, s0 & kmask_iq2xs[i]);
+        reg[i/4+2][i%4] = dl * grid2[i] * select(1, -1, s1 & kmask_iq2xs[i]);
+    }
+}
+
+kernel void kernel_appl_quant_w_iq2_s_t32(
+        constant ggml_metal_kargs_appl_t32 & a,
+        device const char * srcA,
+        device     int8_t * wq,
+        device      float * sw,
+        constant      int & nseg,
+        uint2  tg   [[threadgroup_position_in_grid]],
+        ushort sgi  [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8][32];
+    threadgroup float inv_row[32];
+    const int K = a.K, seg = tg.y, L = K / nseg;
+    const int row = tg.x*32 + lane;
+    device const uchar * tile = (device const uchar *) srcA + (size_t) tg.x*a.tile_bytes;
+    const int c0 = seg*L/16, c1 = (seg + 1)*L/16;
+    float mx = 0.0f;
+    for (int c = c0 + sgi; c < c1; c += 8) {
+        float4x4 v;
+        appl_t32s_deq16(tile, a.b0 + c/16, c % 16, lane, v);
+        for (short r = 0; r < 4; r++) mx = max(mx, max(max(fabs(v[r][0]), fabs(v[r][1])), max(fabs(v[r][2]), fabs(v[r][3]))));
+    }
+    part[sgi][lane] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0) {
+        float v = 0.0f;
+        for (short i = 0; i < 8; i++) v = max(v, part[i][lane]);
+        const float scale = v > 0.0f ? v / 127.0f : 1.0f;
+        if (row < a.M) sw[row*nseg + seg] = scale;
+        inv_row[lane] = 1.0f / scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row >= a.M) return;
+    const float inv = inv_row[lane];
+    device char4 * out = (device char4 *)(wq + (size_t) row * K);
+    for (int c = c0 + sgi; c < c1; c += 8) {
+        float4x4 v;
+        appl_t32s_deq16(tile, a.b0 + c/16, c % 16, lane, v);
+        FOR_UNROLL (short r = 0; r < 4; r++) out[c*4 + r] = char4(clamp(rint(v[r] * inv), -127.0f, 127.0f));
+    }
+}
+
 // iq2_xxs, wide steps: a step covers KB inputs of the simdgroup's 32 rows; lane l decodes 32-input chunk l % (KB/32) of
 // rows l / (KB/32) + (32 / (KB/32)) i, so a load instruction reads KB/32 consecutive chunks of each of 32 / (KB/32) rows
 // (8 cache lines at KB = 128 instead of 32 at one chunk per lane); then KB/32 matmuls of K = 32 on the stage.

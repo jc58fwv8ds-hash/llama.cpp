@@ -17,6 +17,9 @@ int ane_rows2();   // the smaller program row count for halves (256), 0 if not b
 
 // The model's slice, built once (its int8 weights dequantized from the model's tensors); nullptr if unavailable.
 ane_ffn * ane_for_model(const void * model_key, int n_embd, int n_ff, int C, int n_layer, const std::vector<ffn_tensors> & layers);
+struct lin_slice { const ggml_tensor * w; int row0; int col0; };
+// rem5 (12/06): a plain matmul slice per layer (W's rows [row0, row0+n_out), columns [col0, col0+n_in)); nullptr if unavailable
+ane_ffn * ane_lin_for_model(const void * model_key, int n_in, int n_out, int n_layer, const std::vector<lin_slice> & layers);
 bool ane_layer_has_rows2(const void * model_key, int il);   // the layer has a 256-row program
 layer_ud * ane_layer_ud(const void * model_key, int il, int slot = 0);   // slot 1: the second half of a batch (x2 / y2)
 
