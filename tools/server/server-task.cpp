@@ -1910,12 +1910,11 @@ void server_prompt_disk::save(const server_prompt_cache_state & state) {
     if ((int32_t) tokens.size() < min_tokens) {
         return;
     }
-    // media chunks are not serialized, text prompts only
-    const llama_tokens & ids = tokens.get_tokens();
-    for (llama_token t : ids) {
-        if (t == LLAMA_TOKEN_NULL) {
-            return;
-        }
+    // media chunks are not serialized, text prompts only (get_text_tokens drops the media positions: a shorter list
+    // means the prompt has media; get_tokens() would abort whenever a projector is loaded, even for a text prompt)
+    const llama_tokens ids = tokens.get_text_tokens();
+    if (ids.size() != tokens.size()) {
+        return;
     }
 
     {
@@ -2035,7 +2034,9 @@ bool server_prompt_disk::load_best(const server_tokens & tokens_new, float f_kee
         // walk the chain of the new prompt: the entries met share whole blocks with it, the others have
         // an lcp under one block, too short for f_keep >= 0.25 with entries of min_tokens >= 4 blocks
         const int64_t t_start = ggml_time_us();
-        const std::vector<uint64_t> chain_new = hash_chain(tokens_new.get_tokens());
+        // text tokens: the blocks before a media chunk hash as they are, the ones after it are shifted and simply do not
+        // match; the exact lcp below compares media chunks properly
+        const std::vector<uint64_t> chain_new = hash_chain(tokens_new.get_text_tokens());
 
         std::lock_guard<std::mutex> lock(mtx);
         std::vector<const entry *> cand;
@@ -2120,7 +2121,9 @@ bool server_prompt_disk::load_best(const server_tokens & tokens_new, float f_kee
     std::error_code ec;
     std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
 
-    out.prompt.tokens      = server_tokens(tokens, has_mtmd);
+    // the running server's mode, not the writer's: a text entry saved without a projector is restored into a server
+    // with one, and media is then appended to it (push_back of a chunk needs has_mtmd)
+    out.prompt.tokens      = server_tokens(tokens, tokens_new.has_mtmd);
     out.prompt.checkpoints = std::move(checkpoints);
     out.data               = std::move(data);
 
