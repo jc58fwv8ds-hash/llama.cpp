@@ -32,7 +32,10 @@ PORT=${PORT:-8088}
 CTX=${CTX:-49152}                                           # longest Factory prompt 18.5K + edit output limit 16,384
 CACHE_DIR=${CACHE_DIR:-$HOME/Library/Caches/rem5-qwen/pcache}
 CACHE_DISK_MIB=${CACHE_DISK_MIB:-32768}
-MEM_LIMIT_MB=${MEM_LIMIT_MB:-7168}                       # the server's own footprint; idle 2.8 GB; measured peak 4.7 GB (36.8K-token prompt restored from the SSD); worst case ~6.2 GB (48K restore + 1 GiB RAM cache)
+# the server's own footprint. Idle 2.8 GB. Measured peaks: 4.1-4.4 GB in a 16-turn chat (2026-12-07), 4.7 GB restoring a
+# 36.8K-token prompt from the SSD (2026-12-06; a chat prompt stays under ~15K tokens). Worst case ~6.2 GB (a 48K-token
+# restore with the 1 GiB RAM cache full). Limit: the measured peak + 1.9 GB, above that worst case.
+MEM_LIMIT_MB=${MEM_LIMIT_MB:-6656}
 LOG_DIR=$HOME/Library/Logs/rem5-qwen
 PIDFILE=$LOG_DIR/server.pid
 

@@ -24,10 +24,13 @@ Qwen4-35B-A3B (uncensored GGUF, with its image projector) is Local Factory's cod
   from the SSD in about 1 s instead of being read again (36.8K tokens: 69 s → 1.1 s, 2026-12-06).
 - The rem5 optimizations are the installed binary's compiled defaults. `serve.sh` removes every `REM5_*` / `APPLLAMA_*`
   variable it is started with.
-- Memory (32 GB Mac): about 22.5 GB of model on the GPU. The server's own footprint is 2.8 GB idle, 4.7 GB measured at
-  peak, and about 6.2 GB in the worst case.
-- Guard: the server's own footprint (`footprint -p`) is read every 5 s. Past `MEM_LIMIT_MB` (7,168) the server is stopped
-  and the stop is logged. The App starts it again on the next request.
+- Memory (32 GB Mac): about 22.5 GB of model on the GPU. The server's own footprint is 2.8 GB idle, 4.1–4.4 GB in a long
+  chat, 4.7 GB at the measured peak (a 36.8K-token prompt restored from the SSD), and about 6.2 GB in the worst case.
+- Guard: the server's own footprint (`footprint -p`) is read every 5 s. Past `MEM_LIMIT_MB` (6,656: the measured peak
+  + 1.9 GB) the server is stopped and the stop is logged. The App starts it again on the next request.
+- The Mac's swap is not the server's: while the model holds its memory, macOS pushes other apps' pages (editors, browsers,
+  Creative Cloud) to swap, and they stay there until those apps use them again. After the server stops, swap falls back
+  slowly: 30 minutes to 4 hours on 2026-12-07.
 - Exclusive: it refuses to start while another large model runs (splash/Backburner, the Strata server, `mlx_lm.server`,
   another `llama-server`). It also unloads Ollama's models.
 
@@ -60,7 +63,7 @@ Qwen4-35B-A3B (uncensored GGUF, with its image projector) is Local Factory's cod
 | A reply is slow once, then normal | the App's server log: two start lines close together | the guard stopped the server and the App restarted it; see `guard-stops.log` |
 | Pictures refused in chat (「画像を読めるモデルが入っていません」) | catalog option `"seesPictures": true` | the chosen model's option lacks it |
 | Wrong or stale answers to a repeated long prompt | server log lines `load_best: disk prompt cache` | delete `~/Library/Caches/rem5-qwen/pcache` (the cache is rebuilt as prompts come) |
-| The Mac swaps heavily | `serve.sh status` footprint, Activity Monitor | other programs, not the server, when the footprint is under ~5 GB |
+| The Mac swaps heavily | `serve.sh status` footprint, Activity Monitor | other programs pushed out by the model, not the server, when the footprint is under ~5 GB; it falls back as they are used |
 
 ## Going back
 
