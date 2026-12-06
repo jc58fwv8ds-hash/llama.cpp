@@ -12,7 +12,8 @@
 # prompt cache fingerprint includes them, and a stray variable would also hide every saved prompt).
 #
 # Memory (32 GiB Mac): the model keeps about 22.5 GB on the GPU and the image projector 0.9 GB; KV for 48K tokens is about
-# 1.2 GB. No other large model may be resident: the script refuses to start while one is (splash/Backburner, the Strata
+# 1.2 GB. The RAM prompt cache is 1 GiB (one state is ~45 KB per token, 0.9 GB at 20K tokens): reuse beyond the last entry
+# comes from the SSD tier, whose writer shares the state buffers instead of copying them. No other large model may be resident: the script refuses to start while one is (splash/Backburner, the Strata
 # server, mlx_lm.server, another llama-server) and unloads Ollama's models. While it runs, swap is checked every 5 s; past
 # the swap at start + SWAP_MARGIN_MB (2048) the server is stopped and the reason is logged (exit 75).
 set -u
@@ -72,7 +73,7 @@ run() {
     mkdir -p "$CACHE_DIR" "$LOG_DIR"
     local args=(-m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias qwen4-rem5
                 -c "$CTX" -np 1 -fa on
-                --cache-ram 4096
+                --cache-ram 1024
                 --cache-disk "$CACHE_DIR" --cache-disk-size "$CACHE_DISK_MIB" --checkpoint-every 4096)
     [ -n "$MMPROJ" ] && args+=(--mmproj "$MMPROJ")
 

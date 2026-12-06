@@ -711,12 +711,14 @@ struct server_prompt {
     }
 };
 
+// rem5: the buffers are shared, so the SSD tier writes them in the background without a copy (one state is up to
+// ~1.3 GB for Qwen4 at 28K tokens); a RAM entry that is restored or evicted only drops its own reference
 struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
+    std::shared_ptr<common_state_data> main;
+    std::shared_ptr<common_state_data> drft;
 
     size_t size() const {
-        return main.size() + drft.size();
+        return (main ? main->size() : 0) + (drft ? drft->size() : 0);
     }
 };
 
@@ -741,7 +743,7 @@ struct server_prompt_disk {
     server_prompt_disk(const std::string & dir, size_t limit_size, int32_t min_tokens, const std::string & fingerprint);
     ~server_prompt_disk();
 
-    // queue a copy of the entry for writing, in the background
+    // queue the entry for writing, in the background (its state buffers are shared, not copied)
     void save(const server_prompt_cache_state & state);
 
     // read the entry that beats the given scores the most, by the rule the RAM cache uses
@@ -783,8 +785,8 @@ private:
         llama_tokens               tokens;
         bool                       has_mtmd;
         std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
-        std::vector<uint8_t>       main;
-        std::vector<uint8_t>       drft;
+        std::shared_ptr<const common_state_data> main;
+        std::shared_ptr<const common_state_data> drft;
     };
     std::deque<job>         jobs;
     std::condition_variable cv;

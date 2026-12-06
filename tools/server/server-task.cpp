@@ -1937,8 +1937,8 @@ void server_prompt_disk::save(const server_prompt_cache_state & state) {
     j.tokens      = ids;
     j.has_mtmd    = tokens.has_mtmd;
     j.checkpoints = state.prompt.checkpoints;
-    j.main.assign(state.data.main.begin(), state.data.main.end());
-    j.drft.assign(state.data.drft.begin(), state.data.drft.end());
+    j.main        = state.data.main;
+    j.drft        = state.data.drft;
 
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -1972,8 +1972,8 @@ void server_prompt_disk::write(job & j) {
         w.blob(c->data_dft.data(),  c->data_dft.size());
         w.blob(c->data_spec.data(), c->data_spec.size());
     }
-    w.blob(j.main.data(), j.main.size());
-    w.blob(j.drft.data(), j.drft.size());
+    w.blob(j.main ? j.main->data() : nullptr, j.main ? j.main->size() : 0);
+    w.blob(j.drft ? j.drft->data() : nullptr, j.drft ? j.drft->size() : 0);
     const bool ok = w.ok && fflush(f) == 0;
     fclose(f);
 
@@ -2106,10 +2106,10 @@ bool server_prompt_disk::load_best(const server_tokens & tokens_new, float f_kee
         r.blob(c->data_spec);
         checkpoints.push_back(std::move(c));
     }
-    server_prompt_data data;
+    server_prompt_data data { std::make_shared<common_state_data>(), std::make_shared<common_state_data>() };
     if (ok && r.ok) {
-        r.blob(data.main);
-        r.blob(data.drft);
+        r.blob(*data.main);
+        r.blob(*data.drft);
     }
     ok = ok && r.ok;
     fclose(f);
@@ -2175,7 +2175,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    // rem5: with the SSD tier, such an entry is still made, so the caller can pass it to the tier: update() then drops it
+    // (and anything older) from RAM, and the writer keeps the shared buffers until the file is written
+    if (limit_size > 0 && state_size_new > limit_size && disk) {
+        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, kept for the SSD tier only\n",
+                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+    } else if (limit_size > 0 && state_size_new > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
@@ -2229,8 +2234,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.checkpoints =*/ prompt.checkpoints,
         },
         /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
+            /*.main =*/ std::make_shared<common_state_data>(std::move(state_data_tgt)),
+            /*.drft =*/ std::make_shared<common_state_data>(std::move(state_data_dft)),
         },
     });
 
@@ -2286,7 +2291,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
         {
-            auto & data = it_best->data.main;
+            auto & data = *it_best->data.main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -2296,15 +2301,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
 
-            data.clear();
-            data.shrink_to_fit();
+            // drop this entry's reference (the SSD writer may still hold the buffer)
+            it_best->data.main.reset();
         }
 
         {
-            auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
+            if (it_best->data.drft && !it_best->data.drft->empty()) {
                 GGML_ASSERT(ctx_dft);
+
+                auto & data = *it_best->data.drft;
 
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
@@ -2314,8 +2319,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     return false;
                 }
 
-                data.clear();
-                data.shrink_to_fit();
+                it_best->data.drft.reset();
             }
         }
 
