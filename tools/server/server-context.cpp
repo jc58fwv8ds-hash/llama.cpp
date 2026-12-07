@@ -266,8 +266,17 @@ struct server_batch {
     }
 };
 
+// rem5 (measurement): REM5_CKPT_TAIL=0 reads the end of the prompt in one batch (no checkpoint before it)
+static bool rem5_ckpt_tail() {
+    static const bool on = [] { const char * e = getenv("REM5_CKPT_TAIL"); return !e || strcmp(e, "0") != 0; }();
+    return on;
+}
+
 struct server_slot {
     int id;
+
+    // rem5: the checkpoint the running decode captures in-batch (llama_rem5_capture_request), n_tokens, -1 none
+    int64_t cap_n_tokens = -1;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -2794,7 +2803,8 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
+            llama_state_seq_flags flags_tgt = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
         const int id_task = slot.task->id;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
@@ -2850,7 +2860,7 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, flags_tgt);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -4485,6 +4495,14 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
+                    // rem5: in-batch capture of the checkpoint 4 tokens before the prompt end (REM5_CKPT_CAPTURE=1; off by default);
+                    // not with a draft context or speculative state, which would need their own state at that point
+                    static const bool ckpt_capture_ok = [&] {
+                        const char * e = getenv("REM5_CKPT_CAPTURE");
+                        return !(e && strcmp(e, "0") == 0) && llama_rem5_capture_request(ctx_tgt, 0, -1);
+                    }();
+                    const bool ckpt_capture = ckpt_capture_ok && ctx_dft == nullptr && !spec && !input_tokens.has_mtmd;
+
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -4616,11 +4634,16 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                        // rem5: with in-batch capture (ckpt_capture) the state 4 tokens before the end is kept by the last
+                        // decode itself, so the prompt breaks only one ubatch before the end
+                        if (do_checkpoint && rem5_ckpt_tail()) {
+                            const int checkpoint_offsets_cap[] = {n_ubatch, n_ubatch};
+                            const int checkpoint_offsets_std[] = {4 + n_ubatch, 4};
+                            const int * checkpoint_offsets = ckpt_capture ? checkpoint_offsets_cap : checkpoint_offsets_std;
 
                             bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
+                            for (int io = 0; io < 2; ++io) {
+                                const int offset = checkpoint_offsets[io];
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4658,6 +4681,12 @@ private:
 
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
+
+                        // rem5: keep the state 4 tokens before the end of the prompt in this decode, for a checkpoint there
+                        if (ckpt_capture && do_checkpoint && rem5_ckpt_tail() && n_tokens_cur > 4 &&
+                                llama_rem5_capture_request(ctx_tgt, slot.id, (llama_pos) slot.prompt.n_tokens() - 5)) {
+                            slot.cap_n_tokens = slot.prompt.n_tokens() - 4;
+                        }
 
                         slot.init_sampler();
                     } else {
@@ -4869,6 +4898,22 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+
+            // rem5: save the checkpoints the decode captured in-batch
+            for (auto & slot : slots) {
+                if (slot.cap_n_tokens < 0) {
+                    continue;
+                }
+                const llama_pos p = llama_rem5_capture_pos(ctx_tgt, slot.id);
+                if (p == (llama_pos) slot.cap_n_tokens - 1) {
+                    const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    create_checkpoint(slot, slot.prompt.n_tokens() - slot.cap_n_tokens, std::min(pos_min, p), p,
+                            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_REM5_CAPTURED);
+                } else {
+                    SLT_WRN(slot, "in-batch checkpoint at n_tokens = %" PRId64 " was not captured (pos %d)\n", slot.cap_n_tokens, p);
+                }
+                slot.cap_n_tokens = -1;
+            }
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]

@@ -539,6 +539,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= cap_c == mctx->get_capture_c();
 
     return res;
 }
@@ -1260,6 +1261,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->cap_c == mctx->get_recr()->get_capture_c();
 
     return res;
 }
@@ -1307,6 +1309,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->cap_c == mctx->get_recr()->get_capture_c();
 
     return res;
 }
@@ -1380,6 +1383,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->cap_c == mctx->get_recr()->get_capture_c();
 
     return res;
 }
@@ -4117,6 +4121,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->cap_c = mctx_cur->get_capture_c();
 
     return inp;
 }
@@ -4172,6 +4177,18 @@ void llm_graph_context::build_conv_state_store(
                 row_size, cell_offs);
 
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+
+        // rem5: also keep the history as it was cap_c tokens before the end (llama_rem5_capture_request)
+        const int32_t cap_c = mctx_cur->get_capture_c();
+        ggml_tensor * cap = cap_c > 0 && n_seqs == 1 && cap_c < n ? mctx_cur->get_capture_of(s) : nullptr;
+        if (cap != nullptr) {
+            ggml_tensor * hist = ggml_view_3d(ctx0, conv_x,
+                    n_cols, channels, n_seqs,
+                    conv_x->nb[1], conv_x->nb[2],
+                    ggml_row_size(conv_x->type, n - cap_c));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, hist,
+                    ggml_view_2d(ctx0, cap, n_cols*channels, n_seqs, row_size, cell_offs)));
+        }
         return;
     }
 
@@ -4717,6 +4734,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->cap_c == mctx->get_recr()->get_capture_c();
 
     return res;
 }

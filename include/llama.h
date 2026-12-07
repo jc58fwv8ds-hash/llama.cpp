@@ -937,6 +937,16 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// rem5: write the recurrent state captured by llama_rem5_capture_request (partial layout, at the captured position)
+#define LLAMA_STATE_SEQ_FLAGS_REM5_CAPTURED 4
+
+    // rem5: ask the next decode of seq_id to keep the recurrent state right after the token at pos, inside its batch,
+    // so a checkpoint there needs no separate decode. False if the context's memory cannot (no recurrent part, or rollback rows).
+    // After the decode, llama_rem5_capture_pos says which position the kept state is at (-1 none); write it with
+    // LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_REM5_CAPTURED.
+    LLAMA_API bool      llama_rem5_capture_request(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+    LLAMA_API llama_pos llama_rem5_capture_pos    (struct llama_context * ctx, llama_seq_id seq_id);
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

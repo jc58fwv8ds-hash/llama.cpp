@@ -38,6 +38,11 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->tape = n_rs_seq > 0 && rem5_getenv("REM5_RS_TAPE") && atoi(rem5_getenv("REM5_RS_TAPE")) != 0;
     rs_idx.assign(n_seq_max, 0);
     tape_r.assign(n_seq_max, 0);
+    // rem5: REM5_CKPT_CAPTURE=1 (default off until decided): one more row set per sequence for the in-batch capture
+    this->capture = n_rs_seq == 0 && rem5_getenv("REM5_CKPT_CAPTURE") && atoi(rem5_getenv("REM5_CKPT_CAPTURE")) != 0;
+    cap_req.assign(n_seq_max, -1);
+    cap_pos.assign(n_seq_max, -1);
+    cap_cell.assign(n_seq_max, 0);
 
     cells.clear();
     cells.resize(mem_size);
@@ -56,7 +61,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (it == ctx_map.end()) {
             ggml_init_params params = {
                 // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),   // + the appllama tape
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 7u : 5u)*n_layer*ggml_tensor_overhead()),   // + the appllama tape, + the rem5 capture rows
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -78,6 +83,9 @@ llama_memory_recurrent::llama_memory_recurrent(
     s_l.resize(n_layer);
     t_l.resize(n_layer, nullptr);
     p_l.resize(n_layer);
+    cr_l.resize(n_layer, nullptr);
+    cs_l.resize(n_layer, nullptr);
+    cp_l.resize(n_layer, nullptr);
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -121,6 +129,17 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
             p_l[i] = p;
+        }
+
+        if (capture) {
+            cr_l[i] = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), mem_size);
+            cs_l[i] = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), mem_size);
+            ggml_format_name(cr_l[i], "cache_cap_r_l%d", i);
+            ggml_format_name(cs_l[i], "cache_cap_s_l%d", i);
+            if (p_l[i]) {
+                cp_l[i] = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), mem_size);
+                ggml_format_name(cp_l[i], "cache_cap_ple_r_l%d", i);
+            }
         }
     }
 
@@ -170,10 +189,36 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    std::fill(cap_req.begin(), cap_req.end(), -1);
+    std::fill(cap_pos.begin(), cap_pos.end(), -1);
+}
+
+void llama_memory_recurrent::capture_request(llama_seq_id seq_id, llama_pos pos) {
+    if (!capture || seq_id < 0 || (size_t) seq_id >= cap_req.size()) {
+        return;
+    }
+    cap_req[seq_id] = pos;
+    cap_pos[seq_id] = -1;
+}
+
+llama_pos llama_memory_recurrent::capture_pos(llama_seq_id seq_id) const {
+    if (!capture || seq_id < 0 || (size_t) seq_id >= cap_pos.size()) {
+        return -1;
+    }
+    return cap_pos[seq_id];
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     uint32_t new_head = size;
+
+    // rem5: a removal changes what the seq holds, so its captured state no longer belongs to it
+    if (capture) {
+        for (size_t s = 0; s < cap_pos.size(); ++s) {
+            if (seq_id < 0 || (size_t) seq_id == s) {
+                cap_pos[s] = -1;
+            }
+        }
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -795,7 +840,45 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     appl_s_rows.clear();
     appl_tape_meta.clear();
-    GGML_UNUSED(flags);
+
+    // rem5: the captured state (capture_request) in the layout of a one-cell partial state, at the captured position
+    if (flags & LLAMA_STATE_SEQ_FLAGS_REM5_CAPTURED) {
+        GGML_ASSERT(capture && seq_id >= 0 && (size_t) seq_id < cap_pos.size() && cap_pos[seq_id] >= 0);
+        const uint32_t cell_count = 1;
+        io.write(&cell_count, sizeof(cell_count));
+        const llama_pos pos = cap_pos[seq_id];
+        const uint32_t n_seq_id = 0;
+        io.write(&pos, sizeof(pos));
+        io.write(&n_seq_id, sizeof(n_seq_id));
+
+        const uint32_t s_trans = 0;
+        const uint32_t n_layer = hparams.n_layer();
+        io.write(&s_trans, sizeof(s_trans));
+        io.write(&n_layer, sizeof(n_layer));
+        const uint32_t row = cap_cell[seq_id];
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (r_l[il] == nullptr) continue;
+            const int32_t r_type_i = (int32_t) r_l[il]->type;
+            io.write(&r_type_i, sizeof(r_type_i));
+            const uint64_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+            io.write(&r_size_row, sizeof(r_size_row));
+            io.write_tensor(cr_l[il], row * r_size_row, r_size_row);
+            if (p_l[il] != nullptr) {
+                const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+                io.write(&p_size_row, sizeof(p_size_row));
+                io.write_tensor(cp_l[il], row * p_size_row, p_size_row);
+            }
+        }
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (s_l[il] == nullptr) continue;
+            const int32_t s_type_i = (int32_t) s_l[il]->type;
+            io.write(&s_type_i, sizeof(s_type_i));
+            const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            io.write(&s_size_row, sizeof(s_size_row));
+            io.write_tensor(cs_l[il], row * s_size_row, s_size_row);
+        }
+        return;
+    }
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
@@ -1384,7 +1467,43 @@ bool llama_memory_recurrent_context::apply() {
 
     mem->find_slot(ubatches[i_next]);
 
+    // rem5: capture the state at the requested position if this ubatch holds it (one sequence, not at its last token)
+    mem->cap_c = 0;
+    if (mem->capture) {
+        const llama_ubatch & ub = ubatches[i_next];
+        if (ub.n_seqs == 1 && ub.n_seqs_unq == 1 && ub.n_tokens > 1 && ub.pos != nullptr) {
+            const llama_seq_id seq = ub.seq_id[0][0];
+            if (seq >= 0 && (size_t) seq < mem->cap_req.size() && mem->cap_req[seq] >= 0) {
+                const llama_pos first = ub.pos[0];
+                const llama_pos last  = ub.pos[ub.n_tokens - 1];
+                const llama_pos want  = mem->cap_req[seq];
+                if (want >= first && want < last) {
+                    mem->cap_c        = (int32_t) (last - want);
+                    mem->cap_pos[seq] = want;
+                    mem->cap_cell[seq] = mem->head;
+                    mem->cap_req[seq] = -1;
+                }
+            }
+        }
+    }
+
     return true;
+}
+
+int32_t llama_memory_recurrent_context::get_capture_c() const { return is_full ? 0 : mem->cap_c; }
+ggml_tensor * llama_memory_recurrent_context::get_cr_l(int32_t il) const { return mem->cr_l[il]; }
+ggml_tensor * llama_memory_recurrent_context::get_cs_l(int32_t il) const { return mem->cs_l[il]; }
+ggml_tensor * llama_memory_recurrent_context::get_cp_l(int32_t il) const { return mem->cp_l[il]; }
+ggml_tensor * llama_memory_recurrent_context::get_capture_of(const ggml_tensor * t) const {
+    if (!mem->capture) {
+        return nullptr;
+    }
+    for (size_t il = 0; il < mem->r_l.size(); ++il) {
+        if (t == mem->r_l[il]) return mem->cr_l[il];
+        if (t == mem->s_l[il]) return mem->cs_l[il];
+        if (t == mem->p_l[il]) return mem->cp_l[il];
+    }
+    return nullptr;
 }
 
 llama_memory_status llama_memory_recurrent_context::get_status() const {

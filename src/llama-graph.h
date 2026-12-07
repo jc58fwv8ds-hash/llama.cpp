@@ -321,6 +321,7 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+    int32_t cap_c = 0; // rem5: the capture the graph was built for
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

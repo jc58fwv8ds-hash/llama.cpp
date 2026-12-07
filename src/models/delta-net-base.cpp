@@ -526,6 +526,32 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const bool keep = cparams.n_rs_seq > 0;
 
+    // rem5: a ubatch asked to keep the state cap_c tokens before its end (llama_rem5_capture_request) runs the op with
+    // cap_c + 1 snapshot slots and copies slot 0 to the cache and slot cap_c to the capture rows
+    const int32_t cap_c = mctx_cur->get_capture_c();
+    if (!keep && cap_c > 0 && n_seqs == 1 && cap_c < n_seq_tokens) {
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, cap_c + 1);
+        const int64_t D = S_v * S_v * H_v;
+        const size_t  es = ggml_element_size(gdn_out);
+        const size_t  o_state = (size_t) (S_v * H_v * n_seq_tokens) * es;
+
+        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+            0);
+        cb(output, "attn_output", il);
+
+        const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, gdn_out, D, o_state),
+                ggml_view_1d(ctx0, ssm_states_all, D, kv_head * row_size)));
+        ggml_tensor * cs = mctx_cur->get_cs_l(il);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, gdn_out, D, o_state + (size_t) cap_c * D * es),
+                ggml_view_1d(ctx0, cs, D, kv_head * ggml_row_size(cs->type, hparams.n_embd_s()))));
+        return output;
+    }
+
     if (!keep) {
         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
         ggml_tensor * output    = attn_out.first;

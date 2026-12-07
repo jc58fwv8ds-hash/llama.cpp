@@ -1039,6 +1039,7 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
+    int32_t  k_snap; // rem5: snapshot slots K (the staged kernel reads it here, the others as a function constant)
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {

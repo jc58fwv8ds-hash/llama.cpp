@@ -40,3 +40,8 @@ set(TARGET rem5-expprof)
 add_executable(${TARGET} rem5-expprof.cpp)
 target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+set(TARGET rem5-capcheck)
+add_executable(${TARGET} rem5-capcheck.cpp)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -8,6 +8,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -5201,4 +5204,27 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+// rem5: in-batch recurrent state capture (see llama.h)
+static llama_memory_recurrent * rem5_mem_recr(llama_context * ctx) {
+    llama_memory_i * mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * m = dynamic_cast<llama_memory_recurrent *>(mem))   return m;
+    if (auto * m = dynamic_cast<llama_memory_hybrid *>(mem))      return m->get_mem_recr();
+    if (auto * m = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) return m->get_mem_recr();
+    return nullptr;
+}
+
+bool llama_rem5_capture_request(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    llama_memory_recurrent * m = rem5_mem_recr(ctx);
+    if (m == nullptr || !m->capture) {
+        return false;
+    }
+    m->capture_request(seq_id, pos);
+    return true;
+}
+
+llama_pos llama_rem5_capture_pos(llama_context * ctx, llama_seq_id seq_id) {
+    llama_memory_recurrent * m = rem5_mem_recr(ctx);
+    return m ? m->capture_pos(seq_id) : -1;
 }

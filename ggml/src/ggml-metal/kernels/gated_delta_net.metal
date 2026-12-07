@@ -269,7 +269,8 @@ template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta
 // 32 lanes x 4 columns, 5 steps). Blocks of AL_GDN_TB tokens of q, k (128 each), v (the group's 16 rows), gate and beta
 // are loaded once per threadgroup into threadgroup memory, so the per-token dependent chain reads no device memory
 // (the original reads q and k from device memory per token in every one of a head's 128 rows).
-// Only the plain case: S_v = 128, scalar gate (G == 1), no state snapshots (K == 1).
+// Only the plain case: S_v = 128, scalar gate (G == 1). rem5: with K snapshot slots (args.k_snap > 1), slot s gets the
+// state s tokens before the end, like kernel_gated_delta_net_impl.
 #define AL_GDN_ROWS 16
 #define AL_GDN_TB   16
 kernel void kernel_gated_delta_net_appl(
@@ -313,6 +314,13 @@ kernel void kernel_gated_delta_net_appl(
     device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*D + i20;
 
     const int T = args.ne22;
+
+    const bool fused = args.nb_out > 0;
+    const uint attn_size = args.ne22 * args.ne21 * D * args.ne23;
+    device float * state_out = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
+    const uint slot_stride = fused ? (uint) args.nb_out : (uint) (D * D * args.ne21 * args.ne23);
+    const uint state_base = (i23*args.ne21 + i21)*D*D + i20*D;
+
     for (int t0 = 0; t0 < T; t0 += AL_GDN_TB) {
         const int n = min(AL_GDN_TB, T - t0);
         // stage the block (128 threads)
@@ -338,13 +346,15 @@ kernel void kernel_gated_delta_net_appl(
             FOR_UNROLL (short j = 0; j < 16; j++) { ls[j] += tk[t][col0 + j] * d; y += ls[j] * tq[t][col0 + j]; }
             y += simd_shuffle_xor(y, 4); y += simd_shuffle_xor(y, 2); y += simd_shuffle_xor(y, 1);
             if ((lane % 8) == 0) dst_attn[(t0 + t)*args.ne21*D] = y * scale;
+            const int slot = T - 1 - (t0 + t);
+            if (slot > 0 && slot < args.k_snap) {
+                device float * ds = state_out + (uint) slot * slot_stride + state_base;
+                FOR_UNROLL (short j = 0; j < 16; j++) ds[col0 + j] = ls[j];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const bool fused = args.nb_out > 0;
-    const uint attn_size = args.ne22 * args.ne21 * D * args.ne23;
-    device float * state_out = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
-    device float * dst_state = state_out + (i23*args.ne21 + i21)*D*D + i20*D;
+    device float * dst_state = state_out + state_base;
     FOR_UNROLL (short j = 0; j < 16; j++) dst_state[col0 + j] = ls[j];
 }

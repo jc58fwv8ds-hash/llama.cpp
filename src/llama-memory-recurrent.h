@@ -138,6 +138,21 @@ public:
     std::vector<ggml_tensor *> p_l;
     std::vector<ggml_tensor *> t_l;   // tape
 
+    // rem5 (REM5_CKPT_CAPTURE, default on): the state after one chosen token of a prompt batch, kept aside so a checkpoint
+    // inside the batch costs no second forward pass. One row per cell, like r_l / s_l / p_l. The server asks for the
+    // position before a decode (capture_request) and saves the checkpoint from these rows right after it.
+    bool capture = false;
+    std::vector<ggml_tensor *> cr_l;
+    std::vector<ggml_tensor *> cs_l;
+    std::vector<ggml_tensor *> cp_l;
+    std::vector<llama_pos> cap_req;   // per seq: the position whose state to keep in the next ubatch that holds it, -1 none
+    std::vector<llama_pos> cap_pos;   // per seq: the position whose state the capture rows hold, -1 none
+    std::vector<uint32_t>  cap_cell;  // per seq: the capture row (the cell the seq was in when captured)
+    int32_t cap_c = 0;                // for the ubatch being built: tokens from its end back to the captured one, 0 none
+
+    void capture_request(llama_seq_id seq_id, llama_pos pos);
+    llama_pos capture_pos(llama_seq_id seq_id) const;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -203,6 +218,13 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+
+    // rem5: the capture rows and how far back from the ubatch end to capture (0 = no capture in this ubatch)
+    int32_t       get_capture_c() const;
+    ggml_tensor * get_cr_l(int32_t il) const;
+    ggml_tensor * get_cs_l(int32_t il) const;
+    ggml_tensor * get_cp_l(int32_t il) const;
+    ggml_tensor * get_capture_of(const ggml_tensor * t) const; // the capture rows of a cache tensor, or nullptr
 
     int32_t s_copy(int i) const;
 

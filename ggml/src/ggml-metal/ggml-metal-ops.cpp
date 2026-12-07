@@ -2181,7 +2181,9 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     // appllama: the staged scan for prompt reading (S_v 128, scalar gate, no snapshots); APPLLAMA_GDN=0 keeps the original
     static const bool appl_gdn = [] { const char * e = rem5_getenv("REM5_GDN"); return !e || strcmp(e, "0") != 0; }();
-    const bool use_appl = appl_gdn && op->src[2]->ne[0] == 128 && op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 &&
+    // rem5: the staged scan also writes the K snapshot slots (the last K states), so a prompt batch with snapshots keeps it
+    args.k_snap = ggml_get_op_params_i32(op, 0);
+    const bool use_appl = appl_gdn && op->src[2]->ne[0] == 128 && op->src[3]->ne[0] == 1 &&
         op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[2] >= 16;
     if (use_appl) {
         pipeline = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_appl");
