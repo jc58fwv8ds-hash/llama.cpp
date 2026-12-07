@@ -125,10 +125,15 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    struct llama_sampler * chain_r = nullptr; // rem5: the same chain with temp_reasoning, used inside the thinking block
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
+        if (chain_r) {
+            llama_sampler_reset(chain_r);
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -312,7 +317,8 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control ||
+            (params.temp_reasoning >= 0.0f && params.temp_reasoning != params.temp))) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
@@ -443,6 +449,25 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // rem5: a second chain that differs only in its temperature, for the thinking block (needs the reasoning tracker)
+    if (rbudget && params.temp_reasoning >= 0.0f && params.temp_reasoning != params.temp) {
+        common_params_sampling pr = params;
+        pr.temp = params.temp_reasoning;
+        pr.temp_reasoning = -1.0f;
+        pr.grammar = {};
+        pr.grammar_lazy = false;
+        pr.grammar_triggers.clear();
+        pr.reasoning_budget_tokens = -1;
+        pr.reasoning_control = false;
+        pr.backend_sampling = false;
+        common_sampler * tmp = common_sampler_init(model, pr);
+        if (tmp) {
+            result->chain_r = tmp->chain;
+            tmp->chain = nullptr;
+            common_sampler_free(tmp);
+        }
+    }
+
     return result;
 }
 
@@ -454,6 +479,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
+    llama_sampler_free(gsmpl->chain_r);
 
     delete gsmpl;
 }
@@ -503,6 +529,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     }
 
     llama_sampler_accept(gsmpl->chain, token);
+    if (gsmpl->chain_r) {
+        llama_sampler_accept(gsmpl->chain_r, token);
+    }
 
     gsmpl->prev.push_back(token);
 }
@@ -516,7 +545,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * res = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -526,6 +555,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    res->chain_r = gsmpl->chain_r ? llama_sampler_clone(gsmpl->chain_r) : nullptr;
+    return res;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -539,6 +570,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     llama_sampler_copy(src->grmr,    dst->grmr);
     llama_sampler_copy(src->rbudget, dst->rbudget);
     llama_sampler_copy(src->chain,   dst->chain);
+    if (src->chain_r && dst->chain_r) {
+        llama_sampler_copy(src->chain_r, dst->chain_r);
+    }
 
     dst->params     = src->params;
     dst->prev       = src->prev;
@@ -643,11 +677,20 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
 
+    // rem5: inside the thinking block, the chain with the thinking temperature
+    llama_sampler * chain_use = chain;
+    if (gsmpl->chain_r && rbudget) {
+        const auto st = common_reasoning_budget_get_state(rbudget);
+        if (st == REASONING_BUDGET_COUNTING || st == REASONING_BUDGET_FORCING || st == REASONING_BUDGET_WAITING_UTF8) {
+            chain_use = gsmpl->chain_r;
+        }
+    }
+
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    llama_sampler_apply(chain_use, &cur_p);
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -678,7 +721,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr,  &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    llama_sampler_apply(chain_use, &cur_p);
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 

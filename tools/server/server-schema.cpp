@@ -119,6 +119,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_limits(0.0f, std::numeric_limits<float>::infinity())
         ->set_desc("Adjust the randomness of the generated text (0 = greedy)"));
 
+    add((new field_num("reasoning_temperature", params.sampling.temp_reasoning))
+        ->set_desc("rem5: temperature while the model is inside its thinking block (-1 = same as temperature)"));
+
     add((new field_num("dynatemp_range", params.sampling.dynatemp_range))
         ->set_desc("Dynamic temperature range. The final temperature will be in [temperature - range, temperature + range] (0 = disabled)"));
 
