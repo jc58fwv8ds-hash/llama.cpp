@@ -2946,6 +2946,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // rem5 loop: the extra passes repeat layers, so the graph grows with the layer count
+    if (model.hparams.n_layer_loop > 0) {
+        res = (uint32_t) ((uint64_t) res * model.hparams.n_layer_mem() / model.hparams.n_layer_all + 1);
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;

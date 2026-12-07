@@ -2821,6 +2821,34 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // rem5 loop (REM5_LOOP=<dir with loop_adapter_mlx.json + .safetensors>, REM5_LOOP_T=passes): the Looped Qwen4
+    // adapter (jasontitus/loopedqwen-next). The core [core_start, core_end) runs T times; extra pass p starts from the
+    // workspace entry (anchor = the residual entering the core, s = the previous pass's exit) and mixes the previous
+    // exit in before the mixer layers. Pass p >= 1 runs on virtual layers (hparams.set_loop), each with its own caches.
+    struct loop_mixer {
+        ggml_tensor * a = nullptr;            // [hc_dim, rank]
+        ggml_tensor * b = nullptr;            // [rank, hc_dim]
+        ggml_tensor * norm = nullptr;         // [n_embd, hc], 1 + w
+        std::vector<ggml_tensor *> opdk;      // per extra pass (index p - 1): 1 + dkappa, [n_embd, hc]
+        std::vector<ggml_tensor *> gamma;     // per extra pass: gamma, [n_embd, hc]
+    };
+    struct loop_adapter {
+        int  n_pass     = 1;                  // T, 1 = off
+        int  core_start = 0;
+        int  core_end   = 0;
+        bool rms_match_delta = false;         // delta_rms_match (v4)
+        std::string dir;
+        ggml_tensor * entry_a = nullptr;      // [2*hc_dim, rank]
+        ggml_tensor * entry_b = nullptr;      // [rank, hc_dim]
+        ggml_tensor * norm_s  = nullptr;      // 1 + w
+        ggml_tensor * norm_a  = nullptr;
+        std::vector<ggml_tensor *> gs;        // per extra pass: tanh(g_state), [n_embd, hc]
+        std::vector<ggml_tensor *> gm;        // per extra pass: the mix gate (tanh folded in for v4)
+        std::map<int, loop_mixer> mixers;     // by core layer
+        ggml_context * ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+    };
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
@@ -2849,6 +2877,10 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
                             int   il);
+
+        // rem5 loop (see loop_adapter below)
+        ggml_tensor * build_loop_entry(const loop_adapter & lp, int pass, ggml_tensor * anchor, ggml_tensor * s_prev);
+        ggml_tensor * build_loop_mixer(const loop_mixer & mx, int pass, ggml_tensor * x, ggml_tensor * m);
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
@@ -2928,6 +2960,11 @@ struct llama_model_qwen4exp : public llama_model_base {
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    loop_adapter loop;
+    bool loop_fold_tanh = false;
+    void load_loop_adapter();
+    ~llama_model_qwen4exp() override;
 };
 
 struct llama_model_qwen35moe : public llama_model_base {

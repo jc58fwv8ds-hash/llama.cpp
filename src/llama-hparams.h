@@ -548,6 +548,14 @@ struct llama_hparams {
     // number of effective layers (excludes nextn layers)
     uint32_t n_layer() const;
 
+    // rem5 loop (REM5_LOOP): virtual layers n_layer_all .. n_layer_mem() - 1 for the extra passes over the core
+    uint32_t n_layer_loop    = 0;
+    uint32_t loop_core_start = 0;
+    uint32_t loop_n_core     = 0;
+    uint32_t n_layer_mem() const;               // the layers that may hold caches: n_layer_all + n_layer_loop
+    uint32_t loop_base(uint32_t il) const;      // the real layer a (virtual) layer runs
+    void     set_loop(uint32_t core_start, uint32_t n_core, uint32_t n_extra);
+
     // note that this function uses different SWA parameters from those in the hparams
     // note: inlined on purpose for performance reasons
     // TODO: think of a better place for this function

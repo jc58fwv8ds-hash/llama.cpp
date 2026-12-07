@@ -1789,9 +1789,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
-    pimpl->dev_layer.resize(n_layer_all);
+    pimpl->dev_layer.resize(hparams.n_layer_mem());
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+    // rem5 loop: a virtual layer lives where its base layer does
+    for (uint32_t il = n_layer_all; il < hparams.n_layer_mem(); ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer[hparams.loop_base(il)];
     }
 
     // assign the output layer
@@ -1810,7 +1814,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error("model has expert layers but no expert layers are used");
         }
 
-        layers.resize(n_layer_all);
+        // rem5 loop: room for the virtual layers now, so pointers into the list stay valid while loading
+        layers.resize(hparams.n_layer_mem());
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2129,6 +2134,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.no_alloc) {
         // the graph and the memory estimate need the requant tensors too
         load_tensors_requant(ml);
+        // rem5 loop: the virtual layers share every weight of their base layer, as finally loaded
+        for (uint32_t v = hparams.n_layer_all; v < hparams.n_layer_mem(); ++v) {
+            layers[v] = layers[hparams.loop_base(v)];
+        }
         return true;
     }
 
@@ -2157,6 +2166,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // after the data: a mapped weight gets its buffer only when it is loaded
     load_tensors_requant(ml);
+
+    // rem5 loop: the virtual layers share every weight of their base layer, as finally loaded
+    for (uint32_t v = hparams.n_layer_all; v < hparams.n_layer_mem(); ++v) {
+        layers[v] = layers[hparams.loop_base(v)];
+    }
 
     return true;
 }
@@ -3443,26 +3457,27 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
+                        // rem5 loop: the virtual layers past n_layer_all are trunk layers too
                         filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                            return (il < hparams.n_layer() || il >= hparams.n_layer_all) && !hparams.is_recr(il);
                         };
                         filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                            return (il < hparams.n_layer() || il >= hparams.n_layer_all) && hparams.is_recr(il);
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
                             filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
+                                return (il < hparams.n_layer() || il >= hparams.n_layer_all) && !hparams.is_recr(il);
                             };
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
                             }
                         }
                     }
