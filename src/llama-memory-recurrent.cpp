@@ -38,8 +38,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->tape = n_rs_seq > 0 && rem5_getenv("REM5_RS_TAPE") && atoi(rem5_getenv("REM5_RS_TAPE")) != 0;
     rs_idx.assign(n_seq_max, 0);
     tape_r.assign(n_seq_max, 0);
-    // rem5: REM5_CKPT_CAPTURE=1 (default off until decided): one more row set per sequence for the in-batch capture
-    this->capture = n_rs_seq == 0 && rem5_getenv("REM5_CKPT_CAPTURE") && atoi(rem5_getenv("REM5_CKPT_CAPTURE")) != 0;
+    // rem5: one more row set per sequence for the in-batch checkpoint capture (default on since 12/07, REM5_CKPT_CAPTURE=0 turns it off)
+    this->capture = n_rs_seq == 0 && !(rem5_getenv("REM5_CKPT_CAPTURE") && atoi(rem5_getenv("REM5_CKPT_CAPTURE")) == 0);
     cap_req.assign(n_seq_max, -1);
     cap_pos.assign(n_seq_max, -1);
     cap_cell.assign(n_seq_max, 0);

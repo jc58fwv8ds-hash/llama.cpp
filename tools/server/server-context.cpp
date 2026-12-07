@@ -4495,7 +4495,7 @@ private:
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
-                    // rem5: in-batch capture of the checkpoint 4 tokens before the prompt end (REM5_CKPT_CAPTURE=1; off by default);
+                    // rem5: in-batch capture of the checkpoint 4 tokens before the prompt end (default on since 12/07; REM5_CKPT_CAPTURE=0 turns it off);
                     // not with a draft context or speculative state, which would need their own state at that point
                     static const bool ckpt_capture_ok = [&] {
                         const char * e = getenv("REM5_CKPT_CAPTURE");
