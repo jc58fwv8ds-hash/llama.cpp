@@ -76,5 +76,7 @@ Qwen4-35B-A3B (uncensored GGUF, with its image projector) is Local Factory's cod
   Qwen4 model then go to Saluki, and everything else stays on Qwen4.
 - **To the previous App:** quit the App and open `~/Applications/Local Factory 0.9.249.app`.
   - It has no rem5 support and starts the 27B in code edits.
+  - It is not built from 0.9.248: it lacks 0.9.248's completion checks and still has the AI news feature, and part of
+    its code is in no commit (checked 2026-12-07). Nothing in use depends on it; it is only a way back to Saluki.
   - It is signed with the same identity, so permissions carry over.
 - **To the previous server:** swap `~/rem5-serve` and `~/rem5-serve.old` while no server runs.
