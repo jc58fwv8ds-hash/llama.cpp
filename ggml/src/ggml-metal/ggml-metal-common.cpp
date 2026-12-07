@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -46,7 +47,13 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    // rem5: the grouped kernel from 8 tokens (upstream 32). Below 32 the per-token kernel reads each token's experts on
+    // its own, so 16 tokens read 128 experts per layer where the grouped kernel reads the ~56 distinct ones: 9-31 tokens
+    // are 12-40% faster on M5 (Qwen4-35B-A3B, 2026-12-07); at 4 tokens and fewer the grouped kernel is slower.
+    // REM5_MMID_MIN=N overrides (32 = upstream).
+    static const int64_t min_tokens = [] { const char * e = getenv("REM5_MMID_MIN"); return e ? (int64_t) atoi(e) : (int64_t) 8; }();
+
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= min_tokens;
 }
 
 // the most src1 rows of the few-row MMA kernels
