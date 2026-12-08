@@ -1318,3 +1318,40 @@
 
 - 既定オンの集合（REM5_Q8MV_NSG=-1、FA_SPARSE_MAXQ=8、CB_CHUNK=256、ANE共有エキスパート＋z投影、IDX_DIRECT、output.weight Q5_K再構築、MMID_MIN=8、CKPT_CAPTURE）は変更なし。
 - コミット 29228d4（rem5 ブランチ）。fork（jc58fwv8ds-hash/llama.cpp.git）へ push 済み。
+
+## inkling2 アーキテクチャの削除（12-08）
+
+申し送り：handover-inkling2-removal-20261208.md。背景：Inkling 2 Mini は不採用が確定し、モデル本体（~/Models/inkling-2-mini）は削除済み。rem5 フォークに残っている inkling2 アーキテクチャのコードも T32 削除と同じ整理の線で削除対象になった。
+
+### 棚卸し
+
+`git grep -i inkling`（コード・テスト・ドキュメント全体、履歴記録を除く）で参照箇所を洗い出した。conversion 系（Python）には inkling2 への参照は一切なく、C++ 側のみで完結していた：
+
+- アーキテクチャ登録一式：`LLM_ARCH_INKLING2`/`LLM_ARCH_INKLING2_LOOP`（src/llama-arch.h/.cpp の enum・名前表・`llm_arch_is_hybrid`/`llm_arch_supports_rs_rollback`/`llm_arch_supports_mixed_batch`/`llm_arch_supports_sm_tensor`/`llama_arch_supports_save` の各 switch、src/llama-model.cpp のファクトリ switch・filter_attn/filter_recr 分岐・RoPE type switch、src/llama-context.cpp のグラフノード予算の else-if）。
+- inkling2 専用の KV・テンソル定義一式：`LLM_KV_ATTENTION_RELATIVE_*`／`QK_CLIP`／`LOG_SCALE_*`／`LOOP_*`、`LLM_KV_VOCAB_SIZE_UNPADDED`、`LLM_TENSOR_ATTN_REL*`／`Q_CLIP`／`SINK_PROJ`／`*_INP_NORM`／`*_CONV*`／`RES_QUERY`／`LOOP_*`、`LLM_TENSOR_OUTPUT_RES_QUERY`（いずれも inkling2.cpp/inkling2-loop.cpp 以外からの参照ゼロを確認済み）。
+- `llama_layer` の inkling2 専用フィールド一式（src/llama-model.h: attn_rel, attn_rel_bias, attn_q_clip, attn_rel_clip, attn_sink_proj, attn_q_inp_norm/k_inp_norm/v_inp_norm, attn_k_conv/v_conv/k_conv_proj/v_conv_proj, attn_post_conv, attn_res_query, ffn_post_conv, ffn_res_query, output_res_query)。
+- `llama_hparams` の inkling2 専用フィールド一式（src/llama-hparams.h: n_relative, n_relative_extent, n_vocab_unpadded, n_vocab_padded, n_log_scale_floor, f_log_scale_alpha, f_qk_clip, f_relative_clip, n_sconv_channels）。`n_embd_r()`（src/llama-hparams.cpp）の `n_sconv_channels != 0` 分岐のみ除去、LFM2 の `n_shortconv_l_cache` 分岐はそのまま残した。
+- inkling2 専用のグラフ入力クラス一式（src/llama-graph.h/.cpp）：`llm_inkling_prefill_attention`（未使用の予約フック、どこからも割り当てなし）、`llm_graph_input_mem_hybrid_iswa_rel`（距離依存の相対位置バイアス付き hybrid-iSWA 入力、Inkling 専用の密マスク実装）とその `set_input`/`can_reuse`/`build_inp_mem_hybrid_iswa_rel`/`build_attn` 一式。ファイル末尾（旧 4654〜4857 行）にちょうど収まっていたので丸ごと削除。
+- `llama_model_inkling2`／`llama_model_inkling2_loop` の struct 宣言一式（src/models/models.h）と実装ファイル2本（src/models/inkling2.cpp 496行、src/models/inkling2-loop.cpp 129行）を削除。src/CMakeLists.txt は `file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")` でファイルを収集しているため、CMake側の変更は不要。
+- src/llama-vocab.cpp の `tokenizer_pre == "inkling2"` 分岐（LLAMA_VOCAB_PRE_TYPE_GPT4O + special_bos_id 上書き）を除去。
+- tests/test-model-resolution.cpp の `unsloth/inkling-GGUF` 解決テーブル1件（モデル実体が既に無いので対応するテストデータも削除）。
+
+### 共有基盤との切り分け（触らなかったもの）
+
+- **REM5_RS_TAPE／RS_SEQ（delta-net のロールバック）**：`llm_arch_supports_rs_rollback()` から `LLM_ARCH_INKLING2`/`LLM_ARCH_INKLING2_LOOP` の2行だけを削除し、`LLM_ARCH_QWEN4EXP` を含む残り全アーキテクチャはそのまま。共有関数 `appl_set_tape_inputs()`（src/llama-graph.cpp）は4箇所の呼び出し元があり、inkling2 専用の `llm_graph_input_mem_hybrid_iswa_rel::set_input` から呼ぶ1箇所だけを除去、残り3箇所（Qwen4exp 等が使う通常の build_rs 系経路）はそのまま。
+- `LLM_KV_ATTN_RES_BLOCK_SIZE`／`LLM_KV_ACTIVATION_SITU_BETA`／`_LINEAR_BETA`／`LLM_KV_SHORTCONV_L_CACHE`／`LLM_KV_VOCAB_SIZE`／`LLM_TENSOR_ATTN_GATE` は kimi-k3/kimi-k31/lfm2/lfm2moe/lfm3/deepseek2/xing4-0/llama 等が使う共有定義のため、どれも残した（inkling2.cpp 削除後も name 表・switch は無傷）。
+- `clip_kernel`／`conv_residual_kernel`／`control_kernel`／`rel_mask_kernel`／`inkling_dense_backend`（src/models/models.h の graph 内フック）はどこからも代入されていない未使用の予約フックで、REM5_* の名前も付いていなかった。inkling2 専用の struct に同梱されていたため、struct 削除と同時に消えた。
+
+### 裏取り
+
+- ビルド：`cmake --build build-m5`（全ターゲット、テストも含む）エラーなし。
+- 精度（llama-perplexity、wikitext-2-raw/wiki.test.raw、`-c 1024 -b 1024 -ub 8 --chunks 4 -fa on -lm none`、Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf）：
+  - PPL 削除前 7.2811、削除後 7.2811（同値）。
+  - KLD（削除後ロジットを基準に比較）：最大 5.8e-5、Same top p 100.000%（浮動小数ノイズ級、`git stash`/`pop` で削除前コードに戻して採取した基準ロジットと比較）。
+- 速さ（llama-bench、`-p 0 -n 128 -fa 1 -r 3`）：削除前 tg128 = 33.00 ± 0.07 tok/s、削除後 32.76 ± 0.41 tok/s（誤差内で同等）。
+- `ctest -j4`（71件）：最初の1回は4件の想定外失敗（test-batch-alloc の mtp_embd_width 等）が出たが、原因は inkling2 の変更ではなく、models/*.cpp の2ファイル削除で Unity ビルドのグルーピングが変わったのに一部テストバイナリが古いビルドから再リンクされず、新しい libllama.dylib との間で `llama_hparams` の ABI がずれていたこと（stale バイナリ由来）。`cmake --build build-m5`（全ターゲット）でテストバイナリも含めて再ビルドしたところ解消し、残りの失敗は T32 削除セッション（d967c82c0）でも既知だった4件（test-tokenizers-ggml-vocabs：LFS未取得の vocab ファイル、test-jinja-py／test-conversion-fp8：python の jinja2 未インストール、test-quant-type-selection：環境依存）のみで、inkling2 削除による新規failureはなし。
+- `git grep -i inkling`：コード・テストに残存ゼロ（この報告書と申し送りファイル以外）。
+
+### 仕上げ
+
+- 既定オンの集合（REM5_Q8MV_NSG=-1、FA_SPARSE_MAXQ=8、CB_CHUNK=256、ANE共有エキスパート＋z投影、IDX_DIRECT、output.weight Q5_K再構築、MMID_MIN=8、CKPT_CAPTURE）は変更なし。

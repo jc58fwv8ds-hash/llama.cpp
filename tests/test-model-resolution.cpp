@@ -2374,19 +2374,6 @@ static const real_repo real_repos[] = {
       {"UD-Q6_K_XL", "UD-Q6_K_XL/GLM-5.3-UD-Q6_K_XL-00001-of-00016.gguf", 16, "", "", "", "", ""}},
      {"Q6_K_XL", "IQ4_XS", "Q8_0", "BF16"}},
 
-    {"unsloth/inkling-GGUF",
-     {{"BF16/inkling-GGUF-BF16", 41},
-      {"Q8_0/inkling-GGUF-Q8_0", 19},
-      {"UD-IQ1_S/inkling-UD-IQ1_S", 7},
-      {"UD-Q4_K_XL/inkling-UD-Q4_K_XL", 14},
-      {"mmproj-BF16.gguf"}},
-     {
-      {"", "Q8_0/inkling-GGUF-Q8_0-00001-of-00019.gguf", 19, "mmproj-BF16.gguf", "", "", "", ""},
-      {"Q8_0", "Q8_0/inkling-GGUF-Q8_0-00001-of-00019.gguf", 19, "mmproj-BF16.gguf", "", "", "", ""},
-      {"BF16", "BF16/inkling-GGUF-BF16-00001-of-00041.gguf", 41, "mmproj-BF16.gguf", "", "", "", ""},
-      {"UD-Q4_K_XL", "UD-Q4_K_XL/inkling-UD-Q4_K_XL-00001-of-00014.gguf", 14, "mmproj-BF16.gguf", "", "", "", ""}},
-     {"Q4_K_XL", "IQ1_S", "Q8_0", "BF16"}},
-
     {"unsloth/Kimi-K2.6-GGUF",
      {{"BF16/Kimi-K2.6-BF16", 46},
       {"UD-Q4_K_XL/Kimi-K2.6-UD-Q4_K_XL", 14},
