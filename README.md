@@ -1,3 +1,15 @@
+# rem5
+
+llama.cpp を Apple M5 向けに最適化したフォーク。主対象は Qwen4-35B-A3B（MoE、Q4_K_M）。
+
+実測でメモリ帯域の天井（約130GB/s）を確認した上で、プリフィルの経路短縮（深い文脈で +30〜41%）、Neural Engine の併用（共有エキスパート＋GDN z 投影）、SSD への KV 永続化、output.weight の Q5_K 再構築などを入れ、デコード 33.4 tok/s（MacBook Pro 14インチ・32GB）。
+
+設計と実測の記録は [factory-reports](https://github.com/jc58fwv8ds-hash/factory-reports)、M5 GPU 命令の解析道具は [m5-isa-tools](https://github.com/jc58fwv8ds-hash/m5-isa-tools) にあります。Saluki 27B 向けの経路と IQ2 系（T32/T32S）、inkling2 は役目を終えて削除済みです。
+
+以下は上流 llama.cpp の README です。
+
+---
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
