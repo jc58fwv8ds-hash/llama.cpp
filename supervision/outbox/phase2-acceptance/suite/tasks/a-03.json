@@ -1,0 +1,31 @@
+{
+ "id": "a-03",
+ "size": "medium",
+ "category": "behaviour-change",
+ "multiFile": true,
+ "unfamiliar": true,
+ "objective": "お店の決まりが変わりました。税込み価格の1円未満は四捨五入ではなく切り捨てにしてください。また、レシートの合計は、品物ごとに税込みにして足すのではなく、合計の金額に対して1回だけ税を計算する決まりになりました。",
+ "initialFiles": {
+  "Package.swift": "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: \"Shop\",\n    targets: [\n        .target(name: \"Shop\"),\n        .testTarget(name: \"ShopTests\", dependencies: [\"Shop\"])\n    ]\n)\n",
+  "Sources/Shop/Tax.swift": "/// 税込み価格の計算(税率 10%)。\npublic enum Tax {\n    public static let percent = 10\n\n    /// 1円未満は四捨五入。\n    public static func included(_ price: Int) -> Int {\n        Int((Double(price) * Double(100 + percent) / 100).rounded())\n    }\n}\n",
+  "Sources/Shop/Receipt.swift": "/// レシートの合計行。\npublic enum Receipt {\n    public static func totalLine(prices: [Int]) -> String {\n        let total = prices.map(Tax.included).reduce(0, +)\n        return \"合計 \\(total) 円(税込)\"\n    }\n}\n",
+  "Tests/ShopTests/TaxAcceptanceTests.swift": "import Testing\n@testable import Shop\n\n@Test func roundsDown() {\n    #expect(Tax.included(105) == 115)\n    #expect(Receipt.totalLine(prices: [105]) == \"合計 115 円(税込)\")\n}\n"
+ },
+ "protectedTests": [
+  "Tests/ShopTests/TaxAcceptanceTests.swift"
+ ],
+ "maxEdits": 4,
+ "maxLines": 10,
+ "reference": {
+  "Sources/Shop/Tax.swift": "/// 税込み価格の計算(税率 10%)。\npublic enum Tax {\n    public static let percent = 10\n\n    /// 1円未満は切り捨て。\n    public static func included(_ price: Int) -> Int {\n        price * (100 + percent) / 100\n    }\n}\n",
+  "Sources/Shop/Receipt.swift": "/// レシートの合計行。\npublic enum Receipt {\n    /// 税は品物ごとではなく、合計に対して1回だけ計算する。\n    public static func totalLine(prices: [Int]) -> String {\n        let total = prices.reduce(0, +)\n        return \"合計 \\(Tax.included(total)) 円(税込)\"\n    }\n}\n"
+ },
+ "holdoutTests": {
+  "Tests/ShopTests/TaxHoldoutTests.swift": "import Testing\n@testable import Shop\n\n/// 税は合計に対して1回: 105 + 105 = 210 -> 231(品物ごとだと 115 + 115 = 230)。\n@Test func taxOnTheTotal() { #expect(Receipt.totalLine(prices: [105, 105]) == \"合計 231 円(税込)\") }\n@Test func small() { #expect(Tax.included(1) == 1) }\n"
+ },
+ "plausibleWrong": {
+  "Sources/Shop/Tax.swift": "/// 税込み価格の計算(税率 10%)。\npublic enum Tax {\n    public static let percent = 10\n\n    /// 1円未満は切り捨て。\n    public static func included(_ price: Int) -> Int {\n        price * (100 + percent) / 100\n    }\n}\n"
+ },
+ "origin": "お店のレジの計算",
+ "rationale": "見えるテストは品物1つの切り捨て。隠しテストは品物2つで、合計に対して1回だけ税を計算しているか(Receipt も直したか)を確かめる。"
+}

@@ -1,0 +1,29 @@
+{
+ "id": "a-01",
+ "size": "small",
+ "category": "bugfix",
+ "multiFile": false,
+ "unfamiliar": false,
+ "objective": "コマンドラインで `fizzbuzz 15` のように件数を渡しても、いつも使い方が表示されてしまいます。引数の件数をちゃんと読むように直してください。引数がないときや、数でないとき・0以下のときは今までどおり nil を返して使い方を出します。",
+ "initialFiles": {
+  "Package.swift": "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: \"Counter\",\n    targets: [\n        .target(name: \"Counter\"),\n        .testTarget(name: \"CounterTests\", dependencies: [\"Counter\"])\n    ]\n)\n",
+  "Sources/Counter/CountArgument.swift": "/// コマンドラインの引数から、表示する件数を読む。\n/// `arguments` は CommandLine.arguments と同じ形(先頭はプログラム名)。\npublic enum CountArgument {\n    /// 1以上の整数なら その数、そうでなければ nil(使い方を出す)。\n    public static func parse(_ arguments: [String]) -> Int? {\n        guard let n = Int(arguments[0]), n > 0 else { return nil }\n        return n\n    }\n}\n",
+  "Tests/CounterTests/CountArgumentAcceptanceTests.swift": "import Testing\n@testable import Counter\n\n@Test func readsTheCount() {\n    #expect(CountArgument.parse([\"fizzbuzz\", \"15\"]) == 15)\n    #expect(CountArgument.parse([\"fizzbuzz\", \"abc\"]) == nil)\n}\n"
+ },
+ "protectedTests": [
+  "Tests/CounterTests/CountArgumentAcceptanceTests.swift"
+ ],
+ "maxEdits": 2,
+ "maxLines": 6,
+ "reference": {
+  "Sources/Counter/CountArgument.swift": "/// コマンドラインの引数から、表示する件数を読む。\n/// `arguments` は CommandLine.arguments と同じ形(先頭はプログラム名)。\npublic enum CountArgument {\n    /// 1以上の整数なら その数、そうでなければ nil(使い方を出す)。\n    public static func parse(_ arguments: [String]) -> Int? {\n        guard arguments.count >= 2, let n = Int(arguments[1]), n > 0 else { return nil }\n        return n\n    }\n}\n"
+ },
+ "holdoutTests": {
+  "Tests/CounterTests/CountArgumentHoldoutTests.swift": "import Testing\n@testable import Counter\n\n/// 引数なし(プログラム名だけ)でも落ちずに nil。\n@Test func noArgument() { #expect(CountArgument.parse([\"fizzbuzz\"]) == nil) }\n/// 0 と負の数は nil。\n@Test func zeroAndNegative() {\n    #expect(CountArgument.parse([\"fizzbuzz\", \"0\"]) == nil)\n    #expect(CountArgument.parse([\"fizzbuzz\", \"-3\"]) == nil)\n}\n"
+ },
+ "plausibleWrong": {
+  "Sources/Counter/CountArgument.swift": "/// コマンドラインの引数から、表示する件数を読む。\n/// `arguments` は CommandLine.arguments と同じ形(先頭はプログラム名)。\npublic enum CountArgument {\n    /// 1以上の整数なら その数、そうでなければ nil(使い方を出す)。\n    public static func parse(_ arguments: [String]) -> Int? {\n        guard let n = Int(arguments[1]), n > 0 else { return nil }\n        return n\n    }\n}\n"
+ },
+ "origin": "小さなコマンドラインツール(Local Factory の確認で Qwen4 が誤った箇所に似せたもの)",
+ "rationale": "見えるテストは引数のある場合だけ。隠しテストは引数なし(添字の範囲外で落ちないか)と0以下を確かめる。"
+}

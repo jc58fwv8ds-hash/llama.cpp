@@ -1,0 +1,1465 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回答の見比べ（盲検）</title>
+<style>
+:root{color-scheme:light dark;--fg:light-dark(#1d1d1f,#ececea);--bg:light-dark(#fbfbfa,#161615);--card:light-dark(#fff,#1f1f1e);--line:light-dark(#e3e3e0,#33332f);--muted:light-dark(#6b6b68,#9a9a95);--accent:light-dark(#2f6f5e,#7cc4ad)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+.none{color:var(--muted);font-style:italic}
+.vote label{min-height:44px;display:inline-flex;align-items:center;gap:6px}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,"Hiragino Sans",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:24px 20px 80px}
+h1{font-size:22px;margin:0 0 6px} .lead{color:var(--muted);margin:0 0 24px}
+.pair{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:0 0 22px}
+.pair h2{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
+.task{border-left:3px solid var(--accent);padding:2px 0 2px 12px;margin:0 0 14px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px} @media (max-width:800px){.cols{grid-template-columns:1fr}}
+.ans{border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:0} .ans h3{margin:0 0 6px;font-size:14px}
+pre{overflow-x:auto;background:rgba(127,127,127,.1);padding:10px;border-radius:6px;font-size:13px;line-height:1.5}
+code{font-family:ui-monospace,Menlo,monospace;font-size:.92em}
+.vote{display:flex;gap:18px;margin-top:14px;flex-wrap:wrap} .vote label{cursor:pointer}
+.done{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:12px 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+button{font:inherit;padding:7px 14px;border-radius:7px;border:1px solid var(--accent);background:var(--accent);color:var(--bg);cursor:pointer}
+#code{font-family:ui-monospace,Menlo,monospace;user-select:all}
+</style></head><body><main>
+<h1>回答の見比べ（16問）</h1>
+<p class="lead">同じ依頼に対する二つの回答です。どちらがどの設定かは伏せてあります。正しさ・依頼への答え方・読みやすさで選んでください。最後に出るコードを Claude に貼ってください。</p>
+<section class="pair" data-q="1">
+<h2>1 / 16</h2>
+<div class="task"><p>Python で、ネストした辞書を「a.b.c」形式のキーの平らな辞書にする関数を書いて。リストの中は添字をキーにして。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>flatten 関数</b></p><pre><code>from typing import Any
+
+
+def flatten(nested: Any, sep: str = &quot;.&quot;, prefix: str = &quot;&quot;) -&gt; dict:
+    &quot;&quot;&quot;ネストした dict / list を &#x27;a.b.c&#x27; 形式の平らな dict にする。
+
+    - dict のキーはそのまま、list の添字は文字列化した index を使う
+    - 空の dict / list はリーフとして残す
+    &quot;&quot;&quot;
+    out: dict = {}
+
+    if isinstance(nested, dict):
+        if not nested and prefix:
+            out[prefix] = {}
+        for k, v in nested.items():
+            key = f&quot;{prefix}{sep}{k}&quot; if prefix else str(k)
+            out.update(flatten(v, sep, key))
+
+    elif isinstance(nested, (list, tuple)):
+        if not nested and prefix:
+            out[prefix] = []
+        for i, v in enumerate(nested):
+            key = f&quot;{prefix}{sep}{i}&quot; if prefix else str(i)
+            out.update(flatten(v, sep, key))
+
+    else:  # スカラー（リーフ）
+        out[prefix] = nested
+
+    return out</code></pre><p><b>使用例</b></p><pre><code>data = {
+    &quot;a&quot;: {&quot;b&quot;: {&quot;c&quot;: 1}},
+    &quot;users&quot;: [
+        {&quot;name&quot;: &quot;taro&quot;, &quot;tags&quot;: [&quot;x&quot;, &quot;y&quot;]},
+        {&quot;name&quot;: &quot;hanako&quot;},
+    ],
+    &quot;empty&quot;: {},
+    &quot;top&quot;: 42,
+}
+
+for k, v in flatten(data).items():
+    print(f&quot;{k!r}: {v!r}&quot;)</code></pre><pre><code>&#x27;a.b.c&#x27;: 1
+&#x27;users.0.name&#x27;: &#x27;taro&#x27;
+&#x27;users.0.tags.0&#x27;: &#x27;x&#x27;
+&#x27;users.0.tags.1&#x27;: &#x27;y&#x27;
+&#x27;users.1.name&#x27;: &#x27;hanako&#x27;
+&#x27;empty&#x27;: {}
+&#x27;top&#x27;: 42</code></pre><p><b>逆変換（unflatten）</b><br><br>往復させたい場合：</p><pre><code>def unflatten(flat: dict, sep: str = &quot;.&quot;) -&gt; dict:
+    out: dict = {}
+    for path, value in flat.items():
+        parts = path.split(sep)
+        cur = out
+        for i, part in enumerate(parts):
+            if i == len(parts) - 1:
+                cur[part] = value
+                break
+            # 次のキーが数字なら list、それ以外は dict を保証
+            want_list = parts[i + 1].lstrip(&quot;-&quot;).isdigit()
+            if want_list and not isinstance(cur.get(part), list):
+                cur[part] = []
+            elif not want_list and not isinstance(cur.get(part), dict):
+                cur[part] = {}
+            cur = cur[part]
+    return out
+
+
+assert unflatten(flatten(data)) == data</code></pre><p><b>注意点</b><br><br>- <b>キーに区切り文字が含まれる場合</b>（<code>&quot;a.b&quot;</code> のような dict キー）は復元不能なので、<code>sep=&quot;\x00&quot;</code> などを使うか、キーをエスケープしてください。<br>- <b>空コンテナの扱い</b>は好み分け所です。リーフに倒したい場合は <code>if not nested and prefix:</code> の分岐を削除し、<code>out[prefix] = nested</code> にフォールバックさせれば <code>&quot;empty&quot;: {}</code> ではなく <code>&quot;empty&quot;: {}</code> がそのまま入ります（結果は同じなので、消したい側は <code>if not nested: continue</code> を追加）。<br>- <b>再帰の深さ</b>が心配なら <code>sys.setrecursionlimit()</code> を上げるか、<code>(prefix, value)</code> のスタックで回す反復版に置き換えてください。<br>- dict キーが int の場合は <code>str(k)</code> で <code>&quot;1&quot;</code> になります（list 添字と区別できなくなる点だけ注意）。</p></div><div class="ans"><h3>右</h3><p><b>基本形（再帰）</b></p><pre><code>from typing import Any
+
+
+def flatten(obj: Any, sep: str = &quot;.&quot;, prefix: str = &quot;&quot;) -&gt; dict[str, Any]:
+    &quot;&quot;&quot;ネストした dict / list を &#x27;a.b.c&#x27; 形式の平らな dict にする。
+
+    - dict のキーはそのまま、list の添字は文字列の数字になる
+    - 空の dict / list はそれ以上展開せず葉の値として残す
+    &quot;&quot;&quot;
+    out: dict[str, Any] = {}
+
+    def walk(node: Any, key: str) -&gt; None:
+        join = lambda child: f&quot;{key}{sep}{child}&quot; if key else str(child)
+
+        if isinstance(node, dict):
+            if not node:
+                out[key] = {}          # 空でも失われないようにする
+                return
+            for k, v in node.items():
+                walk(v, join(k))
+        elif isinstance(node, (list, tuple)):
+            if not node:
+                out[key] = []
+                return
+            for i, v in enumerate(node):
+                walk(v, join(i))
+        else:
+            out[key] = node
+
+    walk(obj, prefix)
+    return out</code></pre><p><b>使用例</b></p><pre><code>data = {
+    &quot;a&quot;: {&quot;b&quot;: {&quot;c&quot;: 1}},
+    &quot;users&quot;: [
+        {&quot;name&quot;: &quot;tanaka&quot;, &quot;tags&quot;: [&quot;x&quot;, &quot;y&quot;]},
+        {&quot;name&quot;: &quot;sato&quot;},
+    ],
+    &quot;empty&quot;: {},
+    &quot;root&quot;: 42,
+}
+
+flatten(data)
+# {
+#   &#x27;a.b.c&#x27;: 1,
+#   &#x27;users.0.name&#x27;: &#x27;tanaka&#x27;,
+#   &#x27;users.0.tags.0&#x27;: &#x27;x&#x27;,
+#   &#x27;users.0.tags.1&#x27;: &#x27;y&#x27;,
+#   &#x27;users.1.name&#x27;: &#x27;sato&#x27;,
+#   &#x27;empty&#x27;: {},
+#   &#x27;root&#x27;: 42,
+# }</code></pre><p><b>逆変換（必要なら）</b></p><pre><code>def unflatten(flat: dict[str, Any], sep: str = &quot;.&quot;) -&gt; Any:
+    &quot;&quot;&quot;flatten の逆。添字が 0..n-1 で連続する dict を list に戻す。&quot;&quot;&quot;
+    root: dict = {}
+    for path, value in flat.items():
+        keys = path.split(sep)
+        node = root
+        for k in keys[:-1]:
+            node = node.setdefault(k, {})
+        node[keys[-1]] = value
+
+    def convert(node):
+        if not isinstance(node, dict):
+            return node
+        items = {k: convert(v) for k, v in node.items()}
+        if items and all(k.isdigit() for k in items) and \
+                sorted(map(int, items)) == list(range(len(items))):
+            return [items[str(i)] for i in range(len(items))]
+        return items
+
+    return convert(root)</code></pre><pre><code>unflatten(flatten(data)) == data   # True</code></pre><p><b>ポイント</b><br><br>- <b>空コンテナの扱い</b>：再帰で <code>if not node</code> を挟まないと、<code>&quot;empty&quot;</code> キーが結果から消えます（葉として残す／消すは仕様次第）。<br>- <b>非 dict/list は即葉</b>：文字列・数値・<code>None</code>・日付などはそのまま代入されます。タプルも list 同様に添字展開しています。<br>- <b>浅いコピー注意</b>：空 dict/list をそのまま代入すると参照を共有するので、厳密にしたいなら <code>out[key] = type(node)()</code> に置き換えてください。<br>- <b>キーに <code>.</code> を含む場合</b>：<code>sep</code> を <code>&quot;\x00&quot;</code> などに変えるか、<code>unflatten</code> 側でエスケープ処理を入れる必要があります。<br>- <b>再帰の深さ</b>：深い構造が来るなら <code>sys.setrecursionlimit</code> を上げるか、<code>(キー, 値)</code> のスタックで回す反復版にしてください。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q1" value="L"> 左が良い</label>
+<label><input type="radio" name="q1" value="T"> 同じくらい</label>
+<label><input type="radio" name="q1" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="2">
+<h2>2 / 16</h2>
+<div class="task"><p>次の Swift のコードはときどきクラッシュします。原因と直し方を教えて。<br><br>var items: [String] = []<br>DispatchQueue.concurrentPerform(iterations: 100) { i in<br>    items.append(&quot;item \(i)&quot;)<br>}</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>原因: <code>Array.append</code> のデータレース</b><br><br><code>concurrentPerform</code> はクロージャを<b>複数スレッドで並列実行</b>します(100回 = 100スレッドではありませんが、確実に並列になります)。<br><br>一方 <code>Array.append</code> は:<br><br>1. <code>count</code> を読み取る<br>2. 容量が足りなければ<b>バッファを再確保</b>してコピー<br>3. <code>count + 1</code> 番目を書き、<code>count</code> をインクリメント<br><br>この一連の操作が非アトミックです。複数スレッドが同時に走ると<br><br>- 2スレッドが同じ <code>count</code> を見て<b>同じ枠に書き込む</b>(片方の要素が消失)<br>- 再確保中に他スレッドが<b>古いバッファへ書き込む</b>(解放済みメモリ)<br>- <code>count</code> が実容量を超えて<b>範囲外書き込み</b> → <code>EXC_BAD_ACCESS</code> / <code>fatalError</code><br><br>さらに <code>items</code> はローカルな <code>var</code> なので、クロージャからは<b>参照(排他アクセス)でキャプチャ</b>されます。Swift 5+ の排他アクセス検査が引っかかれば <code>Simultaneous accesses to ...</code> の trap になることもあります。<br><br><b>ときどき</b>クラッシュするのは、タイミング次第で競合する窓が広い/狭いだけ。100回でも運が良ければ無症状で通ります(= テストが通るのに本番で落ちる、の典型)。<br><br>---<br><br><b>直し方 1: 事前確保 + 添字で書き込む(推奨・最速)</b><br><br>要素ごとに「担当スレッド」を決めてしまい、書き込み自体を競合させない方法。</p><pre><code>var items = [String](repeating: &quot;&quot;, count: 100)
+items.withUnsafeMutableBufferPointer { buffer in
+    DispatchQueue.concurrentPerform(iterations: 100) { i in
+        buffer[i] = &quot;item \(i)&quot;   // それぞれ別スレッドが別枠だけを書く
+    }
+}
+// items は 0...99 の順で確定</code></pre><p>ポイント:<br>- 再確保が起きないのでバッファの先頭ポインタが不変<br>- 異なるインデックス = 異なるメモリ枠なので競合なし<br>- <b>順序も決定論的</b>になる(おまけの利点)<br><br>---<br><br><b>直し方 2: ロックで守る(シンプル)</b></p><pre><code>let lock = NSLock()
+var items: [String] = []
+DispatchQueue.concurrentPerform(iterations: 100) { i in
+    let s = &quot;item \(i)&quot;
+    lock.lock()
+    items.append(s)
+    lock.unlock()
+}</code></pre><p><code>defer</code> を使いたいなら:</p><pre><code>lock.lock(); defer { lock.unlock() }</code></pre><p>ただし <code>append</code> が直列化されるので並列度は下がり、結果の順序もスレッド次第で不定に。順序が必要なら添字順に並べ替えるか、方法 1 を使ってください。<br><br>高負荷なら <code>os_unfair_lock</code> や Swift 6 の <code>Mutex</code> が速いです:</p><pre><code>import Synchronization
+
+final class Collector: Sendable {
+    private let mutex = Mutex&lt;[String]&gt;([])
+    func append(_ s: String) { mutex.withLock { $0.append(s) } }
+    var all: [String] { mutex.withLock { $0 } }
+}</code></pre><p>---<br><br><b>直し方 3: async/await + TaskGroup(最新コード向け)</b></p><pre><code>let items: [String] = await withTaskGroup(of: String.self) { group in
+    for i in 0..&lt;100 {
+        group.addTask { &quot;item \(i)&quot; }
+    }
+    var result: [String] = []
+    for await s in group { result.append(s) }   // メインタスクで集約
+    return result
+}</code></pre><p>集約を <code>for await</code> で 1箇所(直列)にしているのでロック不要。順序は完了順なので、必要なら <code>(Int, String)</code> を返してソートします。<br><br>---<br><br><b>検出方法</b><br><br>Xcode スキームの <b>Diagnostics → Thread Sanitizer</b> を ON にして実行すると、競合を正確に報告してくれます。</p><pre><code>WARNING: ThreadSanitizer: data race on vtable
+  Write of size 8 by thread T2 ...
+  Previous write ... by thread T1 ...</code></pre><p>---<br><br><b>補足: <code>concurrentPerform</code> の仕様メモ</b><br><br>- クロージャは<b>並列・任意の順序</b>で呼ばれる(逐次実行の保証なし)<br>- 呼び出しスレッドでも実行される(＝デッドロックに注意: 内で <code>sync</code> しない)<br>- 全 iteration が完了するまで<b>ブロックする</b><br>- <code>iterations</code> が 0 なら何もしない<br><br>「結果を配列に集める」ために <code>concurrentPerform</code> を使うなら、基本は <b>方法 1(事前確保 + 添字代入)</b> で大丈夫です。<br><br>---<br><br><b>どちらを選ぶ?</b><br><br>| 状況 | 推奨 |<br>|---|---|<br>| 添字が既に分かっていて、要素数も決まっている | 方法 1 |<br>| 処理ごとに個数が増減する(フィルタ等) | 方法 2(ロック) |<br>| Swift 6 / async 基盤 | 方法 3(TaskGroup) |</p></div><div class="ans"><h3>右</h3><p><b>原因</b><br><br><code>concurrentPerform</code> のクロージャは <code>var items</code> を <b>共有された箱（heap box）経由で参照</b>します。つまり 100 本のスレッドが <b>同じ <code>Array</code> のバッファに対して同時に <code>append</code></b> しています。</p><pre><code>thread A: items.append(...)  → capacity 超過で再確保・copy
+thread B: items.append(...)  → 古いバッファを参照中 / count を同時更新</code></pre><p><code>Array.append</code> は <code>count</code> の更新・capacity 检查・realloc を伴うので、<br><br>* 2 スレッドが同じ index に書き込む<br>* 片方が realloc して古いバッファを解放する<br>* <code>count</code> が破損して巨大な値になる<br><br>→ <code>EXC_BAD_ACCESS</code> / ヒープ破損 / <code>Fatal error: Index out of range</code> といった、<b>ときどき・ときどき違う症状</b>のクラッシュになります。<br><br><code>Array</code> は構造体（値型）なので安全なはずに見えますが、<code>var</code> をクロージャでキャプチャした時点で参照意味論になり、<b>スレッドセーフにはならない</b>のが落とし穴です。<br><br>---<br><br><b>直し方</b><br><br><b>1. 一番おすすめ：index を事前確保して各自の場所だけ書く</b><br><br>並列度的に安全（書き込み先が被らない）で、結果の順序も保証されます。</p><pre><code>var items = [String](repeating: &quot;&quot;, count: 100)
+DispatchQueue.concurrentPerform(iterations: 100) { i in
+    items[i] = &quot;item \(i)&quot;
+}</code></pre><p>さらに厳密にやるなら、バッファを明示します（realloc の可能性をゼロにする意図が伝わる）。</p><pre><code>var items = [String](repeating: &quot;&quot;, count: 100)
+items.withUnsafeMutableBufferPointer { buf in
+    DispatchQueue.concurrentPerform(iterations: 100) { i in
+        buf[i] = &quot;item \(i)&quot;
+    }
+}</code></pre><p><b>2. ロックで守る（順序は非決定論になる）</b></p><pre><code>import Foundation
+
+var items: [String] = []
+let lock = NSLock()
+DispatchQueue.concurrentPerform(iterations: 100) { i in
+    let s = &quot;item \(i)&quot;
+    lock.lock()
+    items.append(s)
+    lock.unlock()
+}</code></pre><p>Swift 6 / iOS 18+ なら <code>Mutex</code>：</p><pre><code>import Synchronization
+
+let box = Mutex&lt;[String]&gt;([])
+DispatchQueue.concurrentPerform(iterations: 100) { i in
+    box.withLock { $0.append(&quot;item \(i)&quot;) }
+}</code></pre><p><b>3. 各スレッドに集めてからマージ（ロックコンテンション最小）</b></p><pre><code>let chunk = 10
+var parts = [[String]](repeating: [], count: 10)
+DispatchQueue.concurrentPerform(iterations: 10) { t in
+    for i in (t * chunk)..&lt;((t + 1) * chunk) {
+        parts[t].append(&quot;item \(i)&quot;)
+    }
+}
+let items = parts.flatMap { $0 }</code></pre><p><b>4. Swift Concurrency に寄せる</b></p><pre><code>let items: [String] = await withTaskGroup(of: String.self) { group in
+    for i in 0..&lt;100 {
+        group.addTask { &quot;item \(i)&quot; }
+    }
+    var collected: [String] = []
+    for await s in group { collected.append(s) }
+    return collected
+}</code></pre><p><b>5. そもそも並列化が不要なら</b><br><br>文字列生成程度なら GCD のオーバーヘッドが損です。</p><pre><code>let items = (0..&lt;100).map { &quot;item \($0)&quot; }</code></pre><p>---<br><br><b>再発防止</b><br><br>* <b>Thread Sanitizer を回す</b>：Scheme → Diagnostics → Thread Sanitizer（または <code>swift build -Xswiftc -sanitize=thread</code>）。この種のバグは TSan が <code>WARNING: ThreadSanitizer: data race</code> として即教えてくれます。<br>* <b>Swift 6 言語モード / Strict Concurrency Checking = Complete</b> にすると、コンパイル時に <code>Capture of &quot;items&quot; with non-sendable type ...</code> として検出されます。<br>* <code>concurrentPerform</code> のクロージャ内では「 shared mutable state を触る = 必ず lock か index 分離 」と割り切る。<br><br>&gt; 補足：<code>concurrentPerform(iterations:)</code> は <code>iterations &gt; 0</code> が必須で、0 だと <code>fatalError</code> になります（今回のクラッシュとは別原因ですが念のため）。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q2" value="L"> 左が良い</label>
+<label><input type="radio" name="q2" value="T"> 同じくらい</label>
+<label><input type="radio" name="q2" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="3">
+<h2>3 / 16</h2>
+<div class="task"><p>このシェルスクリプトの問題点を挙げて直して。<br><br>for f in $(ls *.txt); do<br>  cat $f | grep error &gt; $f.err<br>done</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>問題点</b></p><pre><code>for f in $(ls *.txt); do
+  cat $f | grep error &gt; $f.err
+done</code></pre><p>| # | 問題 | 何が起きるか |<br>|---|---|---|<br>| 1 | <code>$(ls *.txt)</code> で glob を評価 | ファイル名に<b>空白や改行</b>があると別ファイルに分解される。<code>ls</code> の終了コードも無視 |<br>| 2 | <code>.txt</code> が1件も無い | glob が展開されず <code>*.txt</code> がリテラルで渡り <code>ls: cannot access...</code> がエラー出力（<code>ls</code> のバグ的な挙動） |<br>| 3 | <code>$f</code> がクォートなし | 単語分割＋パスネーム展開が再発。<code>-</code> 始まりのファイル名は grep のオプション扱いになる |<br>| 4 | UUOC（<code>cat</code> 不要） | プロセス1個分ムダ。<code>grep</code> は標準入力も読める |<br>| 5 | <code>grep</code> の終了コード未処理 | マッチ0件で exit 1。<code>set -e</code> 下なら<b>ループが途中で死ぬ</b>。逆に素では<b>空の <code>.err</code> が量産</b>される |<br>| 6 | <code>error</code> の部分一致 | <code>errors</code> / <code>Error:</code> / <code>error_code</code> も全部拾う（意図次第だが要確認） |<br>| 7 | shebang・<code>set -u</code> 等なし | 実行環境依存 |<br><br><b>修正版（POSIX sh）</b></p><pre><code>#!/bin/sh
+set -u
+
+for f in *.txt; do
+  [ -e &quot;$f&quot; ] || continue          # glob 不一致（リテラル *.txt）を無視
+  if grep -- error &lt; &quot;$f&quot; &gt; &quot;$f.err&quot;; then
+    :
+  else
+    st=$?
+    [ &quot;$st&quot; -eq 1 ] || exit &quot;$st&quot;  # 2以上は本当のエラー（読み込み失敗等）
+    rm -f &quot;$f.err&quot;                 # 0件なら空ファイルを消す
+  fi
+done</code></pre><p><b>bash 版（nullglob でより素直に）</b></p><pre><code>#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+for f in *.txt; do
+  grep -- error &lt; &quot;$f&quot; &gt; &quot;$f.err&quot; || true
+done</code></pre><p><b>補足</b><br><br><b>大文字小文字・単語境界を厳密にしたい場合</b></p><pre><code>grep -iw -- error &lt; &quot;$f&quot; &gt; &quot;$f.err&quot;          # -w: 単語境界
+grep -iE &#x27;(^|[^[:alnum:]_])error([^[:alnum:]_]|$)&#x27; &lt; &quot;$f&quot; &gt; &quot;$f.err&quot;</code></pre><p><b>大量ファイルなら並列化</b></p><pre><code>find . -maxdepth 1 -name &#x27;*.txt&#x27; -print0 |
+  xargs -0 -P &quot;$(nproc)&quot; -I{} sh -c &#x27;grep -- error &lt; &quot;$1&quot; &gt; &quot;$1.err&quot; || true&#x27; _ {}</code></pre><p><b>ポイントまとめ</b><br>- <code>ls</code> を回すのではなく <b>glob を直接回す</b>（<code>for f in *.txt</code>）<br>- 変数は <b>常にダブルクォート</b><br>- <code>cat file | grep</code> → <b><code>grep &lt; file</code></b>（または <code>grep -- &quot;$f&quot;</code>）<br>- <code>grep</code> の <b>exit 1 = マッチ0件</b> として扱う</p></div><div class="ans"><h3>右</h3><p><b>問題点</b></p><pre><code>for f in $(ls *.txt); do
+  cat $f | grep error &gt; $f.err
+done</code></pre><p>| # | 問題 | 何が起きるか |<br>|---|---|---|<br>| 1 | <code>for f in $(ls ...)</code> で <code>ls</code> をパース | <code>ls</code> の出力を改行で分割する。ファイル名に<b>空白・改行・クォート</b>が入ると壊れる（<code>a b.txt</code> → <code>f=a</code> と <code>f=b.txt</code> の2回）。<code>ls</code> に color/alias/オプションが効いている環境でも壊れる |<br>| 2 | 一致が0件のとき | <code>ls</code> が stderr に出すので結果は空だが、<code>ls</code> が無い/変な環境ではリテラル <code>*.txt</code> がそのままループ変数に入り <code>grep</code> がコケる |<br>| 3 | <code>$f</code> がクォートなし | 単語分割＋グロブ展開が再帰的に起きる。<code>f=&#x27;a*b.txt&#x27;</code> のような名前で別ファイルに展開され得る |<br>| 4 | <code>cat $f \| grep</code> | UUOC（Useless Use of Cat）。プロセスが1つ無駄。<code>grep</code> なら直接読める |<br>| 5 | <code>-</code> で始まるファイル名 | <code>grep error -foo.txt</code> をオプションと誤解釈。<code>--</code> が必要（またはリダイレクトで渡す） |<br>| 6 | <code>grep</code> の終了ステータス未処理 | 不一致は exit 1、真のエラーは exit 2。区別できない。<code>set -e</code>＋<code>pipefail</code> を入れた瞬間にループが死ぬ |<br>| 7 | 空の <code>.err</code> が量産される | マッチ0件でもファイルが作られる |<br>| 8 | shebang / <code>set</code> なし | 実行ファイルの前提が暗黙 |<br>| 9 | パターンがハードコード | <code>error</code> だけ。引数化できる方が汎用 |<br><br>---<br><br><b>修正版（POSIX sh）</b></p><pre><code>#!/bin/sh
+set -u
+
+pattern=${1:-error}
+
+for f in *.txt; do
+    [ -f &quot;$f&quot; ] || continue          # 一致0件でリテラルが渡る対策
+    if grep -- &quot;$pattern&quot; &lt; &quot;$f&quot; &gt; &quot;$f.err&quot;; then
+        :
+    elif [ $? -gt 1 ]; then
+        echo &quot;$0: grep failed on $f&quot; &gt;&amp;2   # exit 2 = 真のエラー
+        exit 2
+    else
+        rm -f &quot;$f.err&quot;               # マッチ0件なら空ファイルを消す
+    fi
+done</code></pre><p><b>修正版（bash・より簡潔）</b></p><pre><code>#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob          # 一致0件で *.txt がリテラルにならない
+
+pattern=${1:-error}
+
+for f in *.txt; do
+    [[ -f $f ]] || continue
+    grep -- &quot;$pattern&quot; &lt;&quot;$f&quot; &gt;&quot;$f.err&quot; || [[ $? == 1 ]]   # 不一致は許容
+done</code></pre><p>---<br><br><b>補足バリエーション</b><br><br><b>巨大ファイル/多数ファイルなら <code>find</code> + <code>xargs</code>（バッチ処理・空ファイル対策込み）</b></p><pre><code>find . -maxdepth 1 -type f -name &#x27;*.txt&#x27; -print0 |
+  xargs -0 -n1 -I{} sh -c &#x27;grep -- error -- &lt;&quot;$1&quot; &gt;&quot;$1.err&quot; || rm -f &quot;$1.err&quot;&#x27; _ {}</code></pre><p><b>並列で流したいなら GNU parallel</b></p><pre><code>find . -maxdepth 1 -type f -name &#x27;*.txt&#x27; -print0 |
+  parallel -0 -j8 &#x27;grep -- error -- &lt;{} &gt;{}.err || rm -f {}.err&#x27;</code></pre><p>ポイントだけ覚えれば、<br><b>「<code>ls</code> をループに使わない」「変数は常にダブルクォート」「<code>cat |</code> やめず直接リダイレクト」「<code>grep</code> の exit 1/2 を区別」</b> の4つです。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q3" value="L"> 左が良い</label>
+<label><input type="radio" name="q3" value="T"> 同じくらい</label>
+<label><input type="radio" name="q3" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="4">
+<h2>4 / 16</h2>
+<div class="task"><p>SQLite で、注文テーブル orders(id, customer_id, total, created_at) から、各顧客の直近の注文だけを取り出す SQL を書いて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>推奨:ウィンドウ関数(SQLite 3.25+)</b></p><pre><code>SELECT id, customer_id, total, created_at
+FROM (
+  SELECT o.*,
+         ROW_NUMBER() OVER (
+           PARTITION BY customer_id
+           ORDER BY created_at DESC, id DESC   -- 同刻なら大きい id を勝たせる
+         ) AS rn
+  FROM orders o
+)
+WHERE rn = 1;</code></pre><p><code>ROW_NUMBER()</code> にして <code>id</code> をタイブレークにしているのは、<code>created_at</code> が同じ注文が複数あっても 1 行に絞るためです(並列で <code>RANK()</code> にすると同刻の行が全部残ります)。<br><br><b>索引なし・古めバージョン向け:NOT EXISTS</b></p><pre><code>SELECT o.id, o.customer_id, o.total, o.created_at
+FROM orders o
+WHERE NOT EXISTS (
+  SELECT 1
+  FROM orders o2
+  WHERE o2.customer_id = o.customer_id
+    AND ( o2.created_at &gt;  o.created_at
+       OR (o2.created_at =  o.created_at AND o2.id &gt; o.id) )
+);</code></pre><p>「自分より新しい注文が同じ顧客に無い」= 直近、という書き方です。<br><br><b>簡潔だが非保証:<code>GROUP BY</code> + <code>MAX(id)</code></b></p><pre><code>SELECT id, customer_id, total, created_at
+FROM orders
+GROUP BY customer_id
+ORDER BY MAX(id);</code></pre><p>SQLite は集約関数と Bare column を組み合わせると、<b>その集約値を取った行</b>の列値を返す仕様なので動きます。ただし「最大値の行を返す」のは <code>MAX</code>/<code>MIN</code> かつ集約が 1 種類の場合の暗黙的な挙動で、標準 SQL ではないため移植性は低め。<code>created_at</code> の最大ではなく <code>id</code> の最大にしている点も注意(<code>id</code> が時系列と一致しない、例:再注文で古い日付を挿入する、場合はウィンドウ関数版を使ってください)。<br><br><b>チュートリアル:「最新注文の集計も一緒に」</b></p><pre><code>SELECT customer_id,
+       COUNT(*)        AS order_count,
+       SUM(total)      AS total_amount,
+       MAX(created_at) AS last_order_at
+FROM orders
+GROUP BY customer_id;</code></pre><p>直近 1 件の内容ではなく顧客単位の統計ならこれで十分です。<br><br><b>インデックス</b></p><pre><code>CREATE INDEX idx_orders_cust_created ON orders(customer_id, created_at DESC, id DESC);</code></pre><p>ウィンドウ関数版はフルスキャンですが、この索引があれば <code>PARTITION BY / ORDER BY</code> を索引入れで処理でき、<code>NOT EXISTS</code> 版も内側検索が index-only になります。<br><br><b>補足:顧客ごとの最新 N 件が欲しくなったとき</b><br><br><code>ROW_NUMBER()</code> の <code>rn</code> をそのまま使うだけで扩展できます。</p><pre><code>SELECT *
+FROM (
+  SELECT o.*,
+         ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created_at DESC, id DESC) AS rn
+  FROM orders o
+)
+WHERE rn &lt;= 3;   -- 直近 3 件</code></pre></div><div class="ans"><h3>右</h3><p><b>推奨:ウィンドウ関数(SQLite 3.25+)</b></p><pre><code>SELECT id, customer_id, total, created_at
+FROM (
+  SELECT o.*,
+         ROW_NUMBER() OVER (
+           PARTITION BY customer_id
+           ORDER BY created_at DESC, id DESC   -- 同刻でも id で1件に絞る
+         ) AS rn
+  FROM orders o
+)
+WHERE rn = 1;</code></pre><p><code>created_at</code> が同じ注文が複数あっても、<code>id</code> の大きい方だけが残るので重複しません。<br><br><b>代替1:相関サブクエリ(LIMIT 1)</b><br><br>全バージョンで動き、インデックスが効けば高速です。</p><pre><code>SELECT o.*
+FROM orders o
+WHERE o.id = (
+  SELECT id FROM orders
+  WHERE customer_id = o.customer_id
+  ORDER BY created_at DESC, id DESC
+  LIMIT 1
+);</code></pre><p><b>代替2:NOT EXISTS(アンチジョイン)</b><br><br>「自分より新しい注文が存在しない」= 直近、という書き方。</p><pre><code>SELECT o.*
+FROM orders o
+WHERE NOT EXISTS (
+  SELECT 1 FROM orders o2
+  WHERE o2.customer_id = o.customer_id
+    AND (o2.created_at &gt; o.created_at
+         OR (o2.created_at = o.created_at AND o2.id &gt; o.id))
+);</code></pre><p><b>代替3:GROUP BY + MAX(id)</b><br><br><code>id</code> が発行順＝時系列と保証できるなら一番シンプル。</p><pre><code>SELECT o.*
+FROM orders o
+JOIN (
+  SELECT customer_id, MAX(id) AS id
+  FROM orders
+  GROUP BY customer_id
+) m ON m.id = o.id;</code></pre><p><b>SQLite 豆知識(1行で書けるが独自仕様)</b><br><br><code>GROUP BY</code> 中に <code>MAX()</code> を使うと、その最大値を取った行の「素の列」が返ってくる仕様があります。</p><pre><code>SELECT customer_id, MAX(id) AS id, total, created_at
+FROM orders
+GROUP BY customer_id;</code></pre><p><code>total</code> / <code>created_at</code> は明示的に集約していないのに、<code>MAX(id)</code> の行の値になります。PostgreSQL 等では構文エラーなので、移植性が必要ならウィンドウ関数版を使ってください。<br><br><b>インデックス</b><br><br>どの書き方でもこの複合インデックスが効きます。</p><pre><code>CREATE INDEX idx_orders_cust_created ON orders(customer_id, created_at DESC, id DESC);</code></pre><p><b>選び方</b><br><br>| 状況 | 推奨 |<br>|---|---|<br>| 迷ったら / 可読性重視 | ウィンドウ関数 |<br>| 旧バージョンの SQLite | 相関サブクエリ |<br>| 顧客数が多い大テーブル | NOT EXISTS + 複合インデックス |<br>| id が単調増加保証、最短のコード | GROUP BY + MAX(id) |</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q4" value="L"> 左が良い</label>
+<label><input type="radio" name="q4" value="T"> 同じくらい</label>
+<label><input type="radio" name="q4" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="5">
+<h2>5 / 16</h2>
+<div class="task"><p>Python の正規表現で、日本の郵便番号（123-4567 形式、ハイフンなしも可）だけに一致するパターンを書いて、例も付けて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div><div class="ans"><h3>右</h3><p><b>郵便番号の正規表現</b><br><br><b>基本パターン</b></p><pre><code>import re
+
+# 123-4567 / 1234567 のみ（前後に数字が続かないように境界を見る）
+POSTAL_RE = re.compile(r&#x27;(?&lt;!\d)\d{3}-?\d{4}(?!\d)&#x27;)</code></pre><p>ポイント:<br><br>| 部分 | 役割 |<br>|---|---|<br>| <code>\d{3}</code> | 上位3桁（地域番号） |<br>| <code>-?</code> | ハイフンは任意 |<br>| <code>\d{4}</code> | 下位4桁 |<br>| <code>(?&lt;!\d)</code> / <code>(?!\d)</code> | 前後に数字があると不成立 → <code>12345678</code> のような誤マッチを防止 |<br><br><b>使用例</b></p><pre><code>tests = [
+    &quot;123-4567&quot;,
+    &quot;1234567&quot;,
+    &quot;〒123-4567&quot;,
+    &quot;東京都千代田区千代田1-1 〒100-0001&quot;,
+    &quot;〠100-0001&quot;,
+    &quot;1234-567&quot;,      # NG（ハイフンの位置が違う）
+    &quot;12345678&quot;,      # NG（8桁）
+    &quot;123-45678&quot;,     # NG
+    &quot;03-1234-5678&quot;,  # NG（電話番号）
+]
+
+for s in tests:
+    m = POSTAL_RE.search(s)
+    print(f&quot;{s!r:45} -&gt; {m.group() if m else None}&quot;)</code></pre><p>出力:</p><pre><code>&#x27;123-4567&#x27;                                    -&gt; 123-4567
+&#x27;1234567&#x27;                                     -&gt; 1234567
+&#x27;〒123-4567&#x27;                                  -&gt; 123-4567
+&#x27;東京都千代田区千代田1-1 〒100-0001&#x27;            -&gt; 100-0001
+&#x27;〠100-0001&#x27;                                  -&gt; 100-0001
+&#x27;1234-567&#x27;                                    -&gt; None
+&#x27;12345678&#x27;                                    -&gt; None
+&#x27;123-45678&#x27;                                   -&gt; None
+&#x27;03-1234-5678&#x27;                                -&gt; None</code></pre><p><b>〒 記号ごと取りたいとき</b><br><br>```python<br>POSTAL_FULL_RE = re.compile(r&#x27;(?:〒|〠)?\s*(?&lt;!\d)\d{3}-?\d{4}(?!\d)&#x27;)<br><br>m = POSTAL_FULL_RE.search(&quot;住所：〠 150-0001&quot;)<br>m.group()        # &#x27;〠 150-0001&#x27;<br>m.group().replace(&quot;</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q5" value="L"> 左が良い</label>
+<label><input type="radio" name="q5" value="T"> 同じくらい</label>
+<label><input type="radio" name="q5" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="6">
+<h2>6 / 16</h2>
+<div class="task"><p>macOS アプリで、ユーザーが選んだフォルダを次回起動後も読めるようにしたい。サンドボックス下での正しいやり方を説明して。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div><div class="ans"><h3>右</h3><p><b>仕組み：Security-Scoped Bookmark</b><br><br>サンドボックスアプリで <code>NSOpenPanel</code> からフォルダを選ぶと、<b>そのプロセスが生存している間だけ</b> 権限が付与されます（Powerbox が一時的に許可を与える）。次回起動すると消えているので、<b>フォルダの「再承認券」を永続化する</b>必要があります。それが <code>NSURLBookmarkCreationWithSecurityScope</code> 付きのブックマークです。<br><br>手順は常にこの 3 ステップです。<br><br>1. <b>保存</b>：選んだ <code>URL</code> → <code>bookmarkData(options: [.withSecurityScope])</code> → <code>UserDefaults</code>（またはキーチェーン）に保存<br>2. <b>解決</b>：次回起動時に <code>URL(resolvingBookmarkData:options: [.withoutUI, .withoutMounting])</code><br>3. <b>スコープ開始</b>：<code>startAccessingSecurityScopedResource()</code> を呼び、実際にファイル操作する間だけ有効にする（対で <code>stop</code> する）<br><br>---<br><br><b>エンタイトルメント</b><br><br><code>App.sandbox</code> が必須で、書き込むなら以下も：</p><pre><code>&lt;key&gt;com.apple.security.app-sandbox&lt;/key&gt;&lt;true/&gt;
+&lt;key&gt;com.apple.security.files.user-selected.read-write&lt;/key&gt;&lt;true/&gt;
+&lt;!-- 読み取り専用なら files.user-selected.read-only --&gt;</code></pre><p>---<br><br><b>#</b></p></div></div>
+<div class="vote">
+<label><input type="radio" name="q6" value="L"> 左が良い</label>
+<label><input type="radio" name="q6" value="T"> 同じくらい</label>
+<label><input type="radio" name="q6" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="7">
+<h2>7 / 16</h2>
+<div class="task"><p>Python で、大きな CSV（10 GB）から特定の列の合計を、メモリを抑えて求めるコードを書いて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>大きな CSV から列合計を出す（メモリ最小構成）</b><br><br><b>1. 基本形：<code>csv</code> モジュール + バッファ集計（依存ゼロ・確実）</b></p><pre><code>import csv
+from math import fsum
+
+def column_sum(path: str, col: str, chunk: int = 1_000_000) -&gt; float:
+    with open(path, newline=&quot;&quot;, encoding=&quot;utf-8&quot;) as f:
+        r = csv.reader(f)
+        idx = next(r).index(col)          # ヘッダは1行だけなので安全
+
+        total = 0.0
+        buf = []
+        append = buf.append
+        for row in r:
+            if len(row) &gt; idx:
+                v = row[idx]
+                if v:                     # 空文字を弾く
+                    append(float(v))
+            if len(buf) &gt;= chunk:
+                total += fsum(buf)        # chunk ごとに厳密加算
+                buf.clear()
+        total += fsum(buf)
+        return total
+
+print(column_sum(&quot;huge.csv&quot;, &quot;amount&quot;))</code></pre><p>ポイント:<br>- <b>ジェネレータで1行ずつ</b>読むのでメモリは数十 MB 固定。<br>- <code>fsum</code> を chunk 単位で使うと、1億行規模でも浮動小数の誤差が蓄積しない（素朴な <code>total += x</code> は誤差が積み上がる）。<br>- <code>newline=&quot;&quot;</code> は必須（csv モジュールの仕様）。<br><br>---<br><br><b>2. 最速：DuckDB（おすすめ）</b><br><br>10 GB 級ならこれ。列をスキャンするだけで、メモリは <code>memory_limit</code> に収束します。</p><pre><code>import duckdb
+
+con = duckdb.connect()
+con.execute(&quot;SET memory_limit=&#x27;2GB&#x27;&quot;)
+con.execute(&quot;SET threads=8&quot;)
+
+q = f&quot;&quot;&quot;
+    SELECT SUM(&quot;{col}&quot;) AS total
+    FROM read_csv(&#x27;huge.csv&#x27;, header = true, all_varchar = false)
+&quot;&quot;&quot;
+print(con.sql(q).fetchone()[0])</code></pre><p>- 型推論を高速化したいなら <code>read_csv_auto</code>、列型を固定するなら <code>dtypes={&#x27;amount&#x27;:&#x27;DOUBLE&#x27;}</code>。<br>- 欠損や不正行がある場合 <code>ignore_errors=true</code>。<br>- 10 GB を数十秒〜数分、C++ 実装なので Python ループの 10〜50 倍速。<br><br>---<br><br><b>3. polars（ストリーミング実行）</b></p><pre><code>import polars as pl
+
+total = (
+    pl.scan_csv(&quot;huge.csv&quot;)
+      .select(pl.col(&quot;amount&quot;).cast(pl.Float64).sum())
+      .collect(engine=&quot;streaming&quot;)   # polars &lt; 1.0 は collect(streaming=True)
+)
+print(total)</code></pre><p><code>scan_csv</code> は遅延評価なので、ディスクから必要な分だけ流し込みます。<br><br>---<br><br><b>4. pandas（既存コードが多い場合）</b></p><pre><code>import pandas as pd
+
+total = 0.0
+for chunk in pd.read_csv(&quot;huge.csv&quot;, usecols=[&quot;amount&quot;],
+                         chunksize=1_000_000, dtype={&quot;amount&quot;: &quot;float64&quot;}):
+    total += chunk[&quot;amount&quot;].sum()</code></pre><p>⚠️ <code>usecols</code> + <code>chunksize</code> でも<b>パースは全列に対して行われ</b>、後で捨てるので遅いです。pandas だけ使うなら <code>dtype</code> を全部指定してメモリを削り、可能なら DuckDB に置き換えるのが現実的。<br><br>---<br><br><b>5. 全核を使いたい：バイト範囲で並列</b><br><br>NVMe / SSD なら I/O より CPU が律速になるので効果大です。</p><pre><code>import os
+from multiprocessing import Pool
+
+def worker(args):
+    path, start, end, idx = args
+    with open(path, &quot;rb&quot;, buffering=0) as f:
+        f.seek(start)
+        if start:
+            f.readline()                 # 途中の不完全な行を破棄
+        total, buf = 0.0, []
+        while f.tell() &lt; end:
+            line = f.readline()
+            if not line:
+                break
+            cell = line.split(b&quot;,&quot;)[idx]  # クォート付き comma がない前提
+            if cell:
+                buf.append(float(cell))
+            if len(buf) &gt;= 200_000:
+                total += math.fsum(buf); buf.clear()
+        total += math.fsum(buf)
+        return total
+
+def parallel_sum(path, col, nproc=8):
+    size = os.path.getsize(path)
+    step = size // nproc
+    ranges = [(i * step, size if i == nproc - 1 else (i + 1) * step)
+              for i in range(nproc)]
+
+    with open(path, &quot;rb&quot;) as f:
+        idx = f.readline().split(b&quot;,&quot;).index(col.encode())
+
+    jobs = [(path, s, e, idx) for s, e in ranges]
+    with Pool(nproc) as p:
+        return sum(p.map(worker, jobs))</code></pre><p>&gt; <code>line.split(b&quot;,&quot;)</code> は <code>csv.reader</code> より 3〜5 倍速です。フィールドに引用符付きカンマがないことを確認してから使ってください。<br><br>---<br><br><b>精度・実務上の注意</b><br><br>| 論点 | 対応 |<br>|---|---|<br>| 浮動小数の誤差 | chunk ごとに <code>math.fsum</code>、または金額をセント等の<b>整数</b>にスケールして <code>int</code> で合計 |<br>| 金額列の完全一致 | <code>Decimal</code> にするが 5〜10 倍遅い。整数化が基本 |<br>| 巨大な1行 / 改行がフィールド内 | <code>open(..., newline=&quot;&quot;)</code> + <code>csv.reader</code> を使う |<br>| エンコーディング | <code>encoding=&quot;utf-8&quot;</code>（BOM 付きなら <code>utf-8-sig</code>） |<br>| 空欄・<code>NA</code> | <code>float()</code> が <code>ValueError</code> を投げるので事前フィルタ、または DuckDB の <code>TRY_CAST</code> |<br><br>DuckDB での <code>TRY_CAST</code> 例:</p><pre><code>SELECT SUM(TRY_CAST(amount AS DOUBLE)) FROM read_csv(&#x27;huge.csv&#x27;, header=true, all_varchar=true);</code></pre><p><b>結論</b>: 迷ったら <b>DuckDB</b>、外部ライブラリを置けない環境なら <b>1 の csv + fsum</b>、さらに速くしたければ <b>5 の並列版</b>です。</p></div><div class="ans"><h3>右</h3><p><b>大きな CSV（10 GB）から特定列の合計</b><br><br><b>1. まずこれ：<code>csv</code> モジュール + 列インデックス（依存なし・省メモリ）</b><br><br>メモリは1行分だけ。C 実装の <code>csv.reader</code> なので結構速いです。</p><pre><code>import csv
+
+def column_sum(path, col=&quot;amount&quot;, encoding=&quot;utf-8&quot;):
+    with open(path, newline=&quot;&quot;, encoding=encoding) as f:
+        reader = csv.reader(f)
+        idx = next(reader).index(col)   # ヘッダから列番号特定
+        total = 0.0
+        for row in reader:
+            if len(row) &lt;= idx:
+                continue
+            v = row[idx].strip()
+            if v:                        # 空文字（欠損）をスキップ
+                total += float(v)
+    return total
+
+print(column_sum(&quot;big.csv&quot;, &quot;amount&quot;))</code></pre><p><b>精度対策</b>（10 GB だと浮動小数の誤差が蓄積しやすいので Kahan 補償を挟む）:</p><pre><code>def column_sum_kahan(path, col=&quot;amount&quot;, encoding=&quot;utf-8&quot;):
+    with open(path, newline=&quot;&quot;, encoding=encoding) as f:
+        reader = csv.reader(f)
+        idx = next(reader).index(col)
+        s = c = 0.0
+        for row in reader:
+            if len(row) &lt;= idx:
+                continue
+            v = row[idx].strip()
+            if not v:
+                continue
+            y = float(v) - c
+            t = s + y
+            c = (t - s) - y
+            s = t
+    return s</code></pre><p>&gt; 桁数固定的（例: 2 桁）なら <code>int(round(float(v) * 100))</code> で整数加算にすると完全一致します。<br><br>---<br><br><b>2. pandas なら <code>chunksize</code></b></p><pre><code>import pandas as pd
+
+total = 0.0
+for chunk in pd.read_csv(
+    &quot;big.csv&quot;,
+    usecols=[&quot;amount&quot;],
+    chunksize=1_000_000,   # 100万行ずつ
+    dtype={&quot;amount&quot;: &quot;float64&quot;},
+    na_values=[&quot;&quot;, &quot;NA&quot;, &quot;null&quot;],
+):
+    total += chunk[&quot;amount&quot;].sum()
+
+print(total)</code></pre><p>メモリは最大でも <code>chunksize</code> 行分（数十 MB）。<br><code>usecols</code> は<b>読み込み自体は全列走査</b>するので CPU 短縮はありません（メモリ短縮用）。<br><br>---<br><br><b>3. 一番手軽＆最速寄り：DuckDB / Polars</b><br><br><b>DuckDB（CSV をそのままクエリ）</b></p><pre><code>import duckdb
+print(duckdb.sql(&quot;&quot;&quot;
+    SELECT SUM(TRY_CAST(amount AS DOUBLE))
+    FROM read_csv(&#x27;big.csv&#x27;, header=true, all_varchar=false)
+&quot;&quot;&quot;).fetchone())</code></pre><p><code>TRY_CAST</code> は変換不能な値を NULL に落としてくれるので安全です。マルチスレッドで数分以内。<br><br><b>Polars（遅延評価＋ストリーミング）</b></p><pre><code>import polars as pl
+print(
+    pl.scan_csv(&quot;big.csv&quot;)
+      .select(pl.col(&quot;amount&quot;).cast(pl.Float64, strict=False).sum())
+      .collect(engine=&quot;streaming&quot;)
+)</code></pre><p>---<br><br><b>4. 並列で更なる高速化（クォート・改行がフィールド内にない場合）</b><br><br>バイト範囲で分割し、境界の不完全行を捨てる方式です。</p><pre><code>import os, math
+from multiprocessing import Pool
+
+def sum_range(args):
+    path, start, end, idx = args
+    total = 0.0
+    with open(path, &quot;rb&quot;) as f:
+        f.seek(start)
+        if start:
+            f.readline()          # 途中まで切れた行を破棄
+        pos = f.tell()
+        for raw in f:
+            parts = raw.split(b&quot;,&quot;)   # クォート前提なしの高速分割
+            if len(parts) &gt; idx:
+                v = parts[idx].strip()
+                if v:
+                    total += float(v)
+            pos += len(raw)
+            if pos &gt;= end:
+                break
+    return total
+
+def parallel_sum(path, col=&quot;amount&quot;, nproc=8):
+    size = os.path.getsize(path)
+    step = size // nproc
+    ranges = [(i * step, size if i == nproc - 1 else (i + 1) * step)
+              for i in range(nproc)]
+
+    with open(path, &quot;rb&quot;) as f:
+        idx = f.readline().decode().rstrip(&quot;\r\n&quot;).split(&quot;,&quot;).index(col)
+
+    with Pool(nproc) as pool:
+        parts = pool.map(sum_range, [(path, s, e, idx) for s, e in ranges])
+    return math.fsum(parts)   # 合算も高精度で
+
+print(parallel_sum(&quot;big.csv&quot;, &quot;amount&quot;))</code></pre><p>---<br><br><b>注意点</b><br><br>| 項目 | 対応 |<br>|---|---|<br>| ヘッダがない | <code>next(reader)</code> をやめて列番号を直接指定 |<br>| 区切りが <code>;</code> や TAB | <code>csv.reader(f, delimiter=&quot;;&quot;)</code> |<br>| エンコーディング | <code>encoding=&quot;utf-8-sig&quot;</code>（BOM 付き Excel 出力） |<br>| 改行がフィールド内 | <code>csv.reader</code> を使う（<code>split(&quot;,&quot;)</code> は壊れる） |<br>| 巨大なフィールド内クォート | <code>csv.field_size_limit(...)</code> を拡大 |<br>| 圧縮ファイル | <code>gzip.open</code> / <code>zstd</code> 対応の reader に差し替え |<br><br><b>推奨</b>：まず 1（または 3 の DuckDB）で正解を出し、時間がかかるなら 4 に。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q7" value="L"> 左が良い</label>
+<label><input type="radio" name="q7" value="T"> 同じくらい</label>
+<label><input type="radio" name="q7" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="8">
+<h2>8 / 16</h2>
+<div class="task"><p>Rust で、文字列の中の単語の出現回数を数えて多い順に上位 5 つを出すコードを書いて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>基本形（<code>HashMap</code> + ソート）</b></p><pre><code>use std::collections::HashMap;
+
+/// 単語の出現回数を数え、回数降順で上位 n 件を返す
+fn top_words(text: &amp;str, n: usize) -&gt; Vec&lt;(String, usize)&gt; {
+    let mut counts: HashMap&lt;String, usize&gt; = HashMap::new();
+
+    for word in text.split_whitespace() {
+        // 句読点などを除去し、小文字正規化
+        let w: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase()) // 1文字→複数文字の可能性に耐える
+            .collect();
+
+        if w.is_empty() {
+            continue;
+        }
+        *counts.entry(w).or_insert(0) += 1;
+    }
+
+    let mut v: Vec&lt;(String, usize)&gt; = counts.into_iter().collect();
+    // 回数降順 → 同点なら辞書順（出力が安定してテストしやすい）
+    v.sort_by(|a, b| b.1.cmp(&amp;a.1).then_with(|| a.0.cmp(&amp;b.0)));
+    v.truncate(n);
+    v
+}
+
+fn main() {
+    let text = &quot;the quick brown fox jumps over the lazy dog. \
+                the dog barks, and the fox runs. a quick fox!&quot;;
+
+    for (word, count) in top_words(text, 5) {
+        println!(&quot;{word:&lt;10} {count}&quot;);
+    }
+}</code></pre><p>出力例:</p><pre><code>the        4
+fox        3
+quick      2
+dog        2
+barks      1</code></pre><p><b>ポイント</b><br><br>- <b><code>split_whitespace()</code></b> は空白の連続を安全に処理。句読点で区切りたいだけなら<br>  <code>text.split(|c: char| !c.is_alphanumeric())</code> にすると <code>dog.</code> のような結合が起きません。<br>- <b><code>flat_map(|c| c.to_lowercase())</code></b> は <code>İ</code> → <code>i̇</code> のように lowercase が 2 文字になる文字に対応（<code>to_lowercase()</code> を丸ごと呼ぶより安全）。<br>- <b>タイブレーク</b>を <code>then_with</code> に入れておくと、実行ごとに順がブレません（<code>sort_by</code> は安定ソートですが、<code>HashMap</code> の反復順が不定なので比較関数側で決めるのが確実）。<br>- 件数 5 件だけなら全ソートで十分。全単語のうち上位 n 件で n が大きい場合は <code>BinaryHeap</code>（<code>Reverse</code>）を使うと <code>O(m log n)</code> になります。<br><br><b><code>BTreeMap</code> を使う簡潔版</b></p><pre><code>use std::collections::BTreeMap;
+
+fn top_words(text: &amp;str, n: usize) -&gt; Vec&lt;(&amp;str, usize)&gt; {
+    let mut counts: BTreeMap&lt;&amp;str, usize&gt; = BTreeMap::new();
+    for w in text.split_whitespace() {
+        *counts.entry(w).or_insert(0) += 1;
+    }
+    // 回数 → 単語 のキーで逆順に回す
+    let mut by_count: BTreeMap&lt;(&amp;str, &amp;str), usize&gt; = counts
+        .iter()
+        .map(|(w, c)| ((*c, *w), *c))
+        .collect();
+
+    by_count.iter().rev().take(n).map(|((c, w), _)| (*w, *c)).collect()
+}</code></pre><p>借用版なので <code>String</code> を都度作らず、大量のテキストでも高速です。<br><br><b>数十 MB 以上のテキストなら</b></p><pre><code>[dependencies]
+rayon = &quot;1&quot;</code></pre><pre><code>use rayon::prelude::*;
+use std::collections::HashMap;
+
+fn top_words(text: &amp;str, n: usize) -&gt; Vec&lt;(String, usize)&gt; {
+    let mut counts: HashMap&lt;String, usize&gt; = text
+        .par_split_whitespace() // rayon の iter 拡張
+        .fold(HashMap::new, |mut m, w| {
+            *m.entry(w.to_lowercase()).or_insert(0) += 1;
+            m
+        })
+        .reduce(|| HashMap::new(), |mut a, b| {
+            for (k, v) in b {
+                *a.entry(k).or_insert(0) += v;
+            }
+            a
+        });
+
+    let mut v: Vec&lt;_&gt; = counts.drain().collect();
+    v.sort_by(|a, b| b.1.cmp(&amp;a.1).then_with(|| a.0.cmp(&amp;b.0)));
+    v.truncate(n);
+    v
+}</code></pre><p><code>fold</code> / <code>reduce</code> でスレッドごとに部分集計してからマージする典型的なパターンです。</p></div><div class="ans"><h3>右</h3><p><b>基本版（sort して上位 5 件）</b></p><pre><code>use std::collections::HashMap;
+
+/// 単語的出现回数を数えて、多い順に上位 k 件を返す
+fn top_k(text: &amp;str, k: usize) -&gt; Vec&lt;(String, usize)&gt; {
+    let mut counts: HashMap&lt;String, usize&gt; = HashMap::new();
+
+    // 英数字以外を区切りとして分割（小文字化して大文字小文字を区別しない）
+    for word in text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        *counts.entry(word.to_string()).or_insert(0) += 1;
+    }
+
+    let mut v: Vec&lt;_&gt; = counts.into_iter().collect();
+    // 件数の降順 → 同数なら辞書順
+    v.sort_unstable_by(|a, b| b.1.cmp(&amp;a.1).then_with(|| a.0.cmp(&amp;b.0)));
+    v.truncate(k);
+    v
+}
+
+fn main() {
+    let text = &quot;\
+the quick brown fox jumps over the lazy dog
+the dog barks and the fox runs
+a quick fox is a happy fox
+&quot;;
+
+    for (word, n) in top_k(text, 5) {
+        println!(&quot;{word:&lt;12} {n}&quot;);
+    }
+}</code></pre><p>出力例:</p><pre><code>fox          4
+the          4
+dog          2
+quick        2
+happy        1</code></pre><p><b>大量データ向け（min-heap で O(n log k)）</b><br><br>上位 k 件だけ欲しいときは、全件ソートせずサイズ k のヒープを保つと高速です。</p><pre><code>use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
+fn top_k_heap(text: &amp;str, k: usize) -&gt; Vec&lt;(String, usize)&gt; {
+    let mut counts: HashMap&lt;String, usize&gt; = HashMap::new();
+    for word in text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        *counts.entry(word.to_string()).or_insert(0) += 1;
+    }
+
+    // Reverse で最小ヒープ化：最小の要素を pop できる
+    let mut heap: BinaryHeap&lt;Reverse&lt;(usize, String)&gt;&gt; = BinaryHeap::with_capacity(k + 1);
+    for (word, n) in counts {
+        heap.push(Reverse((n, word)));
+        if heap.len() &gt; k {
+            heap.pop(); // 最小（＝最下位）を捨てる
+        }
+    }
+
+    let mut out: Vec&lt;_&gt; = heap.into_iter().map(|Reverse((n, w))| (w, n)).collect();
+    out.sort_unstable_by(|a, b| b.1.cmp(&amp;a.1).then_with(|| a.0.cmp(&amp;b.0)));
+    out
+}</code></pre><p><b>ポイント</b><br><br>- <b>単語の切り出し</b>：<code>split(|c: char| !c.is_alphanumeric())</code> は Unicode 対応（日本語のひらがな・漢字も 1「文字」扱いになります）。英字のテキストに限定するなら <code>!c.is_ascii_alphanumeric()</code> に。<br>- <b>ハイフン・アポストロフィ</b>（<code>don&#x27;t</code>, <code>well-known</code>）は区切りになります。保持したい場合は <code>char::is_alphanumeric() || c == &#x27;\&#x27;&#x27; || c == &#x27;-&#x27;</code> などを許容条件に追加。<br>- <b>空文字列の除外</b>：<code>split</code> は先頭・末尾の区切りで空を生むので <code>filter(|w| !w.is_empty())</code> が必要。<br>- <b>同点の並び順</b>：<code>then_with(|| a.0.cmp(&amp;b.0))</code> を付けないと HashMap の順で不定になります。<br>- <b>大文字小文字を区別したい</b>場合：<code>to_lowercase()</code> を外し、分割後の <code>word</code> だけ <code>to_lowercase()</code> する（全体コピーを避けられて軽い）。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q8" value="L"> 左が良い</label>
+<label><input type="radio" name="q8" value="T"> 同じくらい</label>
+<label><input type="radio" name="q8" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="9">
+<h2>9 / 16</h2>
+<div class="task"><p>このコードのメモリリークの原因を指摘して直して。<br><br>class ViewModel {<br>    var timer: Timer?<br>    func start() {<br>        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in self.tick() }<br>    }<br>    func tick() {}<br>}</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>原因：3つの強参照による循環参照</b></p><pre><code>self ──(strong)──▶ timer        // var timer: Timer?
+timer ──(strong)──▶ block       // Timer がクロージャを保持
+block ──(strong)──▶ self        // [weak self] なしで self.tick() をキャプチャ
+RunLoop ──(strong)──▶ timer     // scheduledTimer は RunLoop が所有（invalidate まで）</code></pre><p>クロージャの <code>self</code> が暗黙に <b>strong キャプチャ</b>されるため、<code>self → timer → block → self</code> のループができて <code>deinit</code> が呼ばれません。しかも RunLoop が timer を生かし続けているので、<b>タイマーは永久に発火し続け、メモリも解放されない</b>という二重の問題になります。<br><br><b>修正</b></p><pre><code>final class ViewModel {
+    private var timer: Timer?
+
+    func start() {
+        stop()   // 二重 start による leaked timer を防止
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.tick()          // ① weak キャプチャで循環を断つ
+        }
+        RunLoop.main.add(t, forMode: .common)  // スクロール/トラッキング中も回すなら
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()       // ② RunLoop からの所有も解除
+        timer = nil
+    }
+
+    private func tick() {}
+
+    deinit {
+        stop()                    // ③ 解放されたら必ず止める
+    }
+}</code></pre><p>ポイント:<br><br>- <b>① <code>[weak self]</code></b> … <code>self → timer → block → self</code> のループを解消。<br>- <b>② <code>invalidate()</code></b> … weak にしても *RunLoop は timer を保持し続ける*ので、発火し続ける無駄なタイマーが残る。<code>invalidate()</code> で RunLoop からも外れる。<br>- <b>③ <code>deinit</code></b> … 呼び出し側が <code>stop()</code> し忘れた場合の最後の防衛線。<br><br><b>補足</b><br><br><b>代替1: GCD タイマー</b>（RunLoop モード問題がなく、<code>cancel</code> 後に確実にも消える）</p><pre><code>final class ViewModel {
+    private var source: DispatchSourceTimer?
+
+    func start() {
+        stop()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: 1.0)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        source = t
+    }
+
+    func stop() { source?.cancel(); source = nil }
+    deinit { stop() }
+    private func tick() {}
+}</code></pre><p><b>代替2: async/await（所有が <code>Task</code> に集約され一番楽）</b></p><pre><code>private var task: Task&lt;Void, Never&gt;?
+
+func start() {
+    task = Task { [weak self] in
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(1))
+            self?.tick()
+        }
+    }
+}
+func stop() { task?.cancel(); task = nil }
+deinit { task?.cancel() }</code></pre><p><b>確認方法:</b> <code>deinit { print(&quot;deinit&quot;) }</code> を置いて画面を閉じて出力されるか見る / Xcode Memory Graph で <code>ViewModel</code> と <code>Timer</code> が相互参照になっていないか見る / Instruments の Leaks。<br><br>&gt; 注意: <code>Timer(target: self, selector:)</code> にすると RunLoop は <b>weak</b> に self を持つので循環は起きませんが、<code>self</code> を握り続ける分 <code>deinit</code> が遅れるだけなので、基本は上記の <code>[weak self]</code> + <code>invalidate()</code> が無難です。</p></div><div class="ans"><h3>右</h3><p><b>原因：Timer ⇄ ViewModel の循環参照（retain cycle）</b><br><br>ブロック版 <code>Timer.scheduledTimer</code> は <b>渡したクロージャを強参照で保持</b>します。そこが <code>self</code> を強参照で捕まえると、</p><pre><code>ViewModel ──strong──▶ Timer ──strong──▶ closure ──strong──▶ ViewModel</code></pre><p>という輪になってしまい、外側から <code>ViewModel</code> の参照が消えても解放されません（<code>deinit</code> も呼ばれない）。<br><br>さらに <code>Timer</code> はスケジュールされている間 RunLoop にも保持されるので、<b><code>invalidate()</code> されない限り Timer 自身も生き続ける</b>点に注意。<br><br><b>修正版</b></p><pre><code>final class ViewModel {
+    private var timer: Timer?
+
+    func start() {
+        stop()                       // ①多重 start で Timer が積み上がるのを防止
+
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.tick()             // ②弱参照で輪を断つ
+        }
+        // ③ macOS: .eventTracking モード中（ドラッグ/メニュー操作）も発火させる
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func tick() {}
+
+    deinit {
+        timer?.invalidate()          // ④VM が消えたら Timer も消す
+    }
+}</code></pre><p><b>ポイント</b><br><br>| # | 対応 | 理由 |<br>|---|---|---|<br>| ② | <code>[weak self]</code> | 循環参照を断つ（本命の修正） |<br>| ④ | <code>deinit</code> で <code>invalidate()</code> | <code>[weak self]</code> だけでも self は解放されるが、<b>Timer だけが RunLoop に残り続けて空打ち発火し続ける</b> |<br>| ① | <code>start()</code> 冒頭で <code>stop()</code> | <code>start()</code> を2回呼ぶと前の Timer が参照を失って <code>invalidate()</code> されず、発火が増え続ける |<br>| ③ | <code>.common</code> モード | macOS 固有の「ドラッグ中は動かない」問題の対策（iOS は不要） |<br><br>&gt; <code>[unowned self]</code> にしても輪は断てますが、<code>stop()</code> 後に発火するとクラッシュしうるので、基本は <code>weak</code> が安全です。<br><br><b>代替：Swift Concurrency なら自前タイマを持つ</b><br><br><code>Task</code> のキャンセルで lifecycle が自明になり、Leak が構造化されます。</p><pre><code>final class ViewModel {
+    private var task: Task&lt;Void, Never&gt;?
+
+    func start() {
+        task?.cancel()
+        task = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                self?.tick()
+            }
+        }
+    }
+
+    func stop() { task?.cancel(); task = nil }
+    func tick() {}
+
+    deinit { task?.cancel() }
+}</code></pre><p><b>確認方法</b><br><br>- <code>deinit { print(&quot;dealloc&quot;) }</code> を入れて外参照をnilに → 出なければリーク<br>- Xcode Memory Graph Debugger で <code>Timer</code> → <code>closure</code> → <code>ViewModel</code> の矢印を確認<br>- Instruments: Time Profiler / Allocations で発火回数が増え続ける现象を見る<br><br>※ <code>Timer(timeInterval:target:selector:)</code> を使った書き方は <code>target</code> を強参照で持つので、同じ問題になります（<code>weak</code> ラッパーオブジェクトを挟むか、上のブロック版＋<code>[weak self]</code> が手軽）。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q9" value="L"> 左が良い</label>
+<label><input type="radio" name="q9" value="T"> 同じくらい</label>
+<label><input type="radio" name="q9" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="10">
+<h2>10 / 16</h2>
+<div class="task"><p>Python で、二つのテキストファイルの差分を行単位で、追加・削除がわかる形で出す関数を書いて。標準ライブラリだけで。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div><div class="ans"><h3>右</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q10" value="L"> 左が良い</label>
+<label><input type="radio" name="q10" value="T"> 同じくらい</label>
+<label><input type="radio" name="q10" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="11">
+<h2>11 / 16</h2>
+<div class="task"><p>Swift の enum と switch を使って、簡単な電卓の式（数字と + - * /、かっこなし、優先順位あり）を計算する関数を書いて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div><div class="ans"><h3>右</h3><p><b>設計</b><br><br>| 要素 | 役割 |<br>|---|---|<br>| <code>enum Token</code> | 字句解析後の単位（<code>.number</code> / <code>.op</code>） |<br>| <code>enum Op</code> | 演算子。<code>precedence</code> と <code>apply</code> を <b>switch</b> で実装 |<br>| <code>tokenize</code> | 文字列 → <code>[Token]</code>（単項符号も処理） |<br>| <code>parseExpr(minPrec:)</code> | 優先順位再帰下降法でかっこなし・優先順位ありを評価 |<br><br><b>コード</b></p><pre><code>import Foundation
+
+// MARK: - エラー
+
+enum CalcError: Error, CustomStringConvertible {
+    case emptyExpression
+    case unexpectedToken(String)
+    case divisionByZero
+
+    var description: String {
+        switch self {
+        case .emptyExpression:            return &quot;式が空です&quot;
+        case .unexpectedToken(let s):     return &quot;不正なトークン: \(s)&quot;
+        case .divisionByZero:             return &quot;0 での除算&quot;
+        }
+    }
+}
+
+// MARK: - トークン
+
+enum Token {
+    case number(Double)
+    case op(Op)
+}
+
+// MARK: - 演算子
+
+enum Op: Character {
+    case add = &quot;+&quot;
+    case sub = &quot;-&quot;
+    case mul = &quot;*&quot;
+    case div = &quot;/&quot;
+
+    /// 大きいほど優先度が高い
+    var precedence: Int {
+        switch self {
+        case .add, .sub: return 1
+        case .mul, .div: return 2
+        }
+    }
+
+    func apply(_ lhs: Double, _ rhs: Double) throws -&gt; Double {
+        switch self {
+        case .add: return lhs + rhs
+        case .sub: return lhs - rhs
+        case .mul: return lhs * rhs
+        case .div:
+            guard rhs != 0 else { throw CalcError.divisionByZero }
+            return lhs / rhs
+        }
+    }
+}
+
+// MARK: - 字句解析
+
+func tokenize(_ expression: String) throws -&gt; [Token] {
+    let chars = Array(expression)
+    var tokens: [Token] = []
+    var buffer = &quot;&quot;
+    var i = 0
+
+    // 「直前が演算子 or 先頭」なら - は単項符号（負数）
+    func lastIsOp() -&gt; Bool {
+        guard let last = tokens.last else { return true }
+        if case .op = last { return true }
+        return false
+    }
+
+    func flushNumber() throws {
+        guard !buffer.isEmpty else { return }
+        guard let value = Double(buffer) else {
+            throw CalcError.unexpectedToken(buffer)
+        }
+        tokens.append(.number(value))
+        buffer = &quot;&quot;
+    }
+
+    while i &lt; chars.count {
+        let c = chars[i]
+
+        if c.isWhitespace {
+            try flushNumber()
+            i += 1
+        } else if let op = Op(rawValue: c) {
+            if op == .sub &amp;&amp; lastIsOp() {
+                buffer.append(&quot;-&quot;)          // 単項符号は数値に吸収
+                i += 1
+            } else {
+                try flushNumber()
+                tokens.append(.op(op))
+                i += 1
+            }
+        } else if c.isNumber || c == &quot;.&quot; {
+            buffer.append(c)
+            i += 1
+        } else {
+            throw CalcError.unexpectedToken(String(c))
+        }
+    }
+    try flushNumber()
+
+    guard !tokens.isEmpty else { throw CalcError.emptyExpression }
+    return tokens
+}
+
+// MARK: - 構文解析・評価（優先順位再帰下降法）
+
+func evaluate(_ tokens: [Token]) throws -&gt; Double {
+    var pos = 0
+
+    func parseAtom() throws -&gt; Double {
+        guard pos &lt; tokens.count else { throw CalcError.unexpectedToken(&quot;式の途中&quot;) }
+        switch tokens[pos] {
+        case .number(let value):
+            pos += 1
+            return value
+        case .op(let op):
+            throw CalcError.unexpectedToken(&quot;\(op.rawValue)&quot;)
+        }
+    }
+
+    // minPrec 以上の優先順位を持つ演算子を左から消費する
+    func parseExpr(minPrec: Int) throws -&gt; Double {
+        var lhs = try parseAtom()
+
+        while pos &lt; tokens.count {
+            guard case let .op(op) = tokens[pos], op.precedence &gt;= minPrec else { break }
+            pos += 1
+            // minPrec: op.precedence + 1 → 左結合（10 - 4 - 3 == 3）
+            let rhs = try parseExpr(minPrec: op.precedence + 1)
+            lhs = try op.apply(lhs, rhs)
+        }
+        return lhs
+    }
+
+    let result = try parseExpr(minPrec: 1)
+    guard pos == tokens.count else { throw CalcError.unexpectedToken(&quot;余ったトークン&quot;) }
+    return result
+}
+
+func calculate(_ expression: String) throws -&gt; Double {
+    try evaluate(tokenize(expression))
+}</code></pre><p><b>使い方</b></p><pre><code>for expr in [&quot;1 + 2 * 3&quot;,
+             &quot;2 * 3 + 4 * 5&quot;,
+             &quot;100 / 4 - 7&quot;,
+             &quot;2 + 3 * 4 - 6 / 2&quot;,
+             &quot;-4 + 10 / 2&quot;,
+             &quot;1.5 * 4&quot;] {
+    do {
+        let v = try calculate(expr)
+        print(&quot;\(expr) = \(v)&quot;)
+    } catch {
+        print(&quot;\(expr) → エラー: \(error)&quot;)
+    }
+}
+
+// 1 + 2 * 3 = 7.0
+// 2 * 3 + 4 * 5 = 26.0
+// 100 / 4 - 7 = 18.0
+// 2 + 3 * 4 - 6 / 2 = 11.0
+// -4 + 10 / 2 = 1.0
+// 1.5 * 4 = 6.0</code></pre><p><b>ポイント</b><br><br>- <b>優先順位</b>：<code>parseExpr(minPrec:)</code> に渡す最小優先度で制御。<code>*</code> を消費した後の右側は <code>minPrec: 2 + 1 = 3</code> で呼ぶので、<code>*</code> の右に <code>+</code> が混入せず、自然に <code>2 * (3 + 4)</code> ではなく <code>(2 * 3) + 4</code> になる。<br>- <b>左結合</b>：<code>minPrec: op.precedence + 1</code> が鍵</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q11" value="L"> 左が良い</label>
+<label><input type="radio" name="q11" value="T"> 同じくらい</label>
+<label><input type="radio" name="q11" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="12">
+<h2>12 / 16</h2>
+<div class="task"><p>Python で、指定したフォルダの下の重複ファイル（中身が同じ）を見つけるスクリプトを書いて。大きいファイルも速く。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>考え方（ここが速さの秘訣）</b><br><br>全ファイルをハッシュする一番遅い方法です。実</p></div><div class="ans"><h3>右</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q12" value="L"> 左が良い</label>
+<label><input type="radio" name="q12" value="T"> 同じくらい</label>
+<label><input type="radio" name="q12" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="13">
+<h2>13 / 16</h2>
+<div class="task"><p>JavaScript で、深いオブジェクトの比較（deep equal）を、循環参照があっても止まらないように書いて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div><div class="ans"><h3>右</h3><p class="none">（回答なし：考えている途中で長さの上限 3000 トークンに達し、答えが出なかった）</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q13" value="L"> 左が良い</label>
+<label><input type="radio" name="q13" value="T"> 同じくらい</label>
+<label><input type="radio" name="q13" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="14">
+<h2>14 / 16</h2>
+<div class="task"><p>Swift で、指定した時刻（毎日 9:00）に通知を出す設定のコードを書いて。許可の確認も含めて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>毎日 9:00 に通知を出す（UNCalendarNotificationTrigger + repeats）</b><br><br><b>1. マネージャ本体</b></p><pre><code>import UserNotifications
+import Foundation
+
+final class NotificationManager {
+
+    static let shared = NotificationManager()
+    private let center = UNUserNotificationCenter.current()
+
+    // MARK: - 許可のリクエスト
+
+    /// 未決定のときだけシステムダイアログを出す
+    func requestAuthorization() async -&gt; Bool {
+        // すでに許可済みなら再リクエストしてもダイアログが出ないので先に状態を見る
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return true
+        case .denied:
+            return false            // ← 設定画面へ誘導する
+        case .notDetermined:
+            fallthrough
+        @unknown default:
+            do {
+                return try await center.requestAuthorization(options: [.alert, .sound, .badge])
+            } catch {
+                print(&quot;認証リクエスト失敗: \(error)&quot;)
+                return false
+            }
+        }
+    }
+
+    var currentStatus: UNAuthorizationStatus {
+        get async {
+            await center.notificationSettings().authorizationStatus
+        }
+    }
+
+    // MARK: - 予約
+
+    /// 毎日 9:00 に通知を予約（同じ identifier なので再設定で上書きされる）
+    func scheduleDaily(at hour: Int = 9, minute: Int = 0,
+                       title: String = &quot;おはようございます ☀️&quot;,
+                       body: String = &quot;今日も1日始めましょう&quot;) async {
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.userInfo = [&quot;type&quot;: &quot;dailyReminder&quot;]
+
+        var comps = DateComponents()
+        comps.hour = hour
+        comps.minute = minute
+
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+        // タイムゾーンを固定したいとき（TZ が変わっても 9:00 を維持）
+        // trigger.calendar = Calendar(identifier: .iso8601)
+
+        let request = UNNotificationRequest(identifier: &quot;daily.\(hour).\(minute)&quot;,
+                                            content: content,
+                                            trigger: trigger)
+        do {
+            try await center.add(request)
+        } catch {
+            print(&quot;予約失敗: \(error)&quot;)
+        }
+    }
+
+    /// 予約の取り消し
+    func cancelDaily() {
+        center.removePendingNotificationRequests(withIdentifiers: [&quot;daily.9.0&quot;])
+    }
+
+    /// デバッグ用：今予約されている一覧
+    func dumpPending() async {
+        let pending = await center.pendingNotificationRequests()
+        pending.forEach {
+            let t = $0.trigger as? UNCalendarNotificationTrigger
+            print(&quot;\($0.identifier) nextDate: \(t?.nextTriggerDate as Any?)&quot;)
+        }
+    }
+}</code></pre><p><b>2. 呼び出し側（SwiftUI 例）</b></p><pre><code>struct SettingsView: View {
+    @State private var enabled = false
+    @State private var status: UNAuthorizationStatus = .notDetermined
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Toggle(&quot;毎朝 9:00 に通知&quot;, isOn: $enabled)
+                .onChange(of: enabled) { newValue in
+                    Task { await apply(enabled: newValue) }
+                }
+
+            if status == .denied {
+                Button(&quot;設定で許可する&quot;) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                .foregroundStyle(.orange)
+            }
+        }
+        .padding()
+        .task {
+            status = await NotificationManager.shared.currentStatus
+            let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
+            enabled = pending.contains { $0.identifier == &quot;daily.9.0&quot; }
+        }
+    }
+
+    private func apply(enabled: Bool) async {
+        guard enabled else {
+            NotificationManager.shared.cancelDaily()
+            return
+        }
+        guard await NotificationManager.shared.requestAuthorization() else { return }
+        await NotificationManager.shared.scheduleDaily()
+        await NotificationManager.shared.dumpPending()
+    }
+}</code></pre><p><b>3. フォアグラウンド中にも表示する（おまけ）</b><br><br>通知の予約だけなら delegate 不要ですが、アプリ起動中にも出したい場合：</p><pre><code>extension NotificationManager: UNUserNotificationCenterDelegate {
+    func configure() { center.delegate = self }   // 起動時に一度呼ぶ
+
+    func userNotificationCenter(_ c: UNUserNotificationCenter,
+                                willPresent n: UNNotification,
+                                withCompletionHandler handler:
+                                @escaping (UNNotificationPresentationOptions) -&gt; Void) {
+        handler([.banner, .list, .sound])   // iOS 14+
+    }
+}</code></pre><pre><code>// AppDelegate.swift
+func application(_ app: UIApplication,
+                 didFinishLaunchingWithOptions opts: [UIApplication.LaunchOptionsKey: Any]?) -&gt; Bool {
+    NotificationManager.shared.configure()
+    return true
+}</code></pre><p><b>注意点</b><br><br>| 項目 | 内容 |<br>|---|---|<br>| <b>再リクエスト</b> | 一度 <code>.denied</code> になると <code>requestAuthorization</code> を呼んでもダイアログは出ない → 設定画面誘導が必須 |<br>| <b>重複予約</b> | 同じ <code>identifier</code> なら <code>add</code> で上書きされるので、起動ごとに呼んでも何本も積もらない |<br>| <b>repeats の挙動</b> | 9:00 を過ぎた状態で予約すると「翌日 9:00」から発火。当日分をさかのぼって出ない |<br>| <b>上限</b> | pending 予約は 64 本まで。<code>removePending...</code> で掃除を |<br>| <b>テスト</b> | 9:00 まで待てないなら <code>hour = 今+1分</code> の一時的な予約や、<code>repeats: false</code> で動作確認すると速い |<br>| <b>Info.plist</b> | iOS 13+ は宣言不要（<code>UIUserNotificationSettings</code> 等が必要だったのは iOS 12 まで） |</p></div><div class="ans"><h3>右</h3><p><b>毎朝 9:00 のローカル通知（許可確認つき）</b><br><br><code>UNCalendarNotificationTrigger</code> に <b>hour/minute だけを指定</b>して <code>repeats: true</code> にすると、毎日同じ時刻に発火します。アプリが落ちている・再起動しても OS 側で保持されます。<br><br><b>本体：スケジューラ</b></p></div></div>
+<div class="vote">
+<label><input type="radio" name="q14" value="L"> 左が良い</label>
+<label><input type="radio" name="q14" value="T"> 同じくらい</label>
+<label><input type="radio" name="q14" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="15">
+<h2>15 / 16</h2>
+<div class="task"><p>Swift で、二分探索で、ソート済み配列の中で target 以上の最初の位置を返す関数を書いて。境界の扱いも説明して。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>実装（lower bound）</b></p><pre><code>/// 昇順ソート済み配列の中で `target` **以上**の値を持つ最初の添字を返す。
+/// 条件を満たす要素が一つもなければ `array.count` を返す。
+/// - Complexity: O(log n)
+func lowerBound&lt;T: Comparable&gt;(_ array: [T], target: T) -&gt; Int {
+    var low = 0
+    var high = array.count          // 探索範囲は半開区間 [low, high)
+    while low &lt; high {
+        let mid = low + (high - low) / 2   // (low+high)/2 のオーバーフロー回避
+        if array[mid] &gt;= target {
+            high = mid              // mid が候補。まだ左に smaller があるかも
+        } else {
+            low = mid + 1           // mid は条件を満たさない → 除外
+        }
+    }
+    return low                      // 終了時は low == high
+}</code></pre><p><b>境界の扱い</b><br><br><b>1. 半開区間 <code>[low, high)</code> を使う</b><br><br><code>high</code> の初期値を <code>array.count</code>（＝末尾の<b>次</b>）にすると、<code>low == high</code> が「空範囲＝見つかった位置」と自然に表現できます。<br><br>| 変数 | 不変条件（ループ中ずっと成立） |<br>|---|---|<br>| <code>low</code> | <code>array[0..&lt;low]</code> はすべて <code>target</code> <b>未満</b> |<br>| <code>high</code> | <code>array[high..&lt;count]</code> はすべて <code>target</code> <b>以上</b> |<br><br><code>low &lt; high</code> のときだけ範囲が残っているので、終了時は <code>low == high</code> でこの2つが一致し、その値が「<code>target</code> 以上の最初の位置」になります。<br><br><b>2. <code>high = mid</code> か <code>low = mid + 1</code> か</b><br><br>分岐のポイントは <b>「<code>mid</code> を残すか捨てるか」</b> です。<br><br>- <code>array[mid] &gt;= target</code> … <code>mid</code> は答えになりうるが、それより左に同じ条件の位置があるかもしれない → <b><code>high = mid</code></b>（残す）<br>- <code>array[mid] &lt; target</code> … <code>mid</code> は答えになりえない → <b><code>low = mid + 1</code></b>（捨てる）<br><br><code>high = mid</code> にしたので範囲は必ず縮小します（<code>mid &lt; high</code> が常に成り立つ）。もし <code>low &lt;= high</code> 型の書き方にする場合は <code>high = array.count - 1</code>、<code>mid</code> が条件を満たしても <code>low = mid + 1</code>、不満たしても <code>high = mid - 1</code> となり、<code>low &gt; high</code> で抜けます。両方とも正しく書けば同じ結果です。<b>混在させないこと</b>が事故の元です。<br><br><b>3. 端のケース</b><br><br>| 入力 | 戻り値 | 理由 |<br>|---|---|---|<br>| <code>[]</code> | <code>0</code> | <code>low == high == 0</code> で即終了 |<br>| <code>target</code> が最小値より小さい | <code>0</code> | 全要素が条件を満たす |<br>| <code>target</code> が最大値より大きい | <code>count</code> | 全要素が条件を満たさない（＝末尾の次） |<br>| 重複あり <code>[1,3,3,3,5]</code>, <code>target=3</code> | <code>1</code> | <code>&gt;=</code> なので重複の先頭を拾う |<br><br><code>count</code> を返すのは「存在しない」の合図として便利で、<code>array[lowerBound]</code> をそのまま引ける（<code>count</code> のときだけ範囲外）ため、挿入位置としてもそのまま使えます。<br><br><b>使い回し</b></p><pre><code>let a = [1, 3, 3, 3, 5]
+
+lowerBound(a, target: 0)  // 0  ← 全部 &gt;= 0
+lowerBound(a, target: 3)  // 1  ← 重複の先頭
+lowerBound(a, target: 4)  // 4  ← 5 の位置
+lowerBound(a, target: 9)  // 5  ← count（存在しない）</code></pre><p><b>upper bound（<code>&gt;</code>）との違い</b><br><br><code>&gt;=</code> を <code>&gt;</code> に変えるだけで「<code>target</code> より大きい最初の位置」になります。</p><pre><code>func upperBound&lt;T: Comparable&gt;(_ array: [T], target: T) -&gt; Int {
+    var low = 0, high = array.count
+    while low &lt; high {
+        let mid = low + (high - low) / 2
+        if array[mid] &gt; target { high = mid } else { low = mid + 1 }
+    }
+    return low
+}
+
+// target と完全一致する要素の範囲 [start, end)
+let start = lowerBound(a, target: 3)   // 1
+let end   = upperBound(a, target: 3)   // 4
+// a[start..&lt;end] == [3, 3, 3]
+// end &gt; start なら存在する（contains）</code></pre><p><b>補足</b><br><br>- <b><code>Collection</code> 版に一般化</b>したい場合は <code>RandomAccessCollection</code> にすると添字アクセスできます：</p><pre><code>func lowerBound&lt;C: RandomAccessCollection&gt;(_ c: C, target: C.Element) -&gt; Int
+    where C.Index == Int { /* 同上、c.count の代わりに c.endIndex 等 */ }</code></pre><p>- <b>降順配列</b>なら <code>&gt;=</code> / <code>&lt;</code> を反転し、<code>high = mid</code> / <code>low = mid + 1</code> の向きも入れ替えます（不変条件を書き直せばOK）。<br>- 標準ライブラリに <code>lowerBound</code> は無いので、頻出するならこの2関数を拡張に入れるのが定番です。</p></div><div class="ans"><h3>右</h3><p><b>実装（lower bound）</b></p><pre><code>/// ソート済み配列の中で `target` 以上の値を持つ最初の添字を返す。
+/// 該当がなければ `array.count`（＝挿入位置）を返す。
+func lowerBound&lt;T: Comparable&gt;(_ array: [T], target: T) -&gt; Int {
+    var left = 0
+    var right = array.count          // 半開区間 [left, right)
+    while left &lt; right {
+        let mid = left + (right - left) / 2   // オーバーフロー回避写法
+        if array[mid] &lt; target {
+            left = mid + 1            // mid 自身は「以上」側なので捨てる
+        } else {
+            right = mid               // mid が候補なので残す
+        }
+    }
+    return left
+}</code></pre><p><b>境界の扱い</b><br><br><b>1. 区間を半開 <code>[left, right)</code> にする</b><br><br>両端閉 <code>[left, right]</code> にすると、<code>right = mid</code> の側で縮まらないことがあり無限ループの温床になります。半開にすると：<br><br>| 分岐 | 更新 | 縮まる理由 |<br>|---|---|---|<br>| <code>array[mid] &lt; target</code> | <code>left = mid + 1</code> | <code>mid &lt; right</code> なので <code>left</code> は必ず進む |<br>| <code>array[mid] &gt;= target</code> | <code>right = mid</code> | <code>mid &lt; right</code> なので <code>right</code> は必ず下がる |<br><br><code>mid = left + (right - left) / 2</code> は <code>left &lt;= mid &lt; right</code> を保証するので、<code>right = mid</code> が実質的な縮小になります（<code>mid = (left+right)/2</code> だと <code>left == right - 1</code> のとき <code>mid == left</code> となり、<code>left = mid + 1</code> 側で進み、<code>right = mid</code> 側で…と収束が遅れる/止まる事故が起き得ます）。<br><br><b>2. ループ条件は <code>left &lt; right</code></b><br><br><code>left == right</code> のとき、それまでの候補がすべて消えた＝答えがそこ、という意味になります。<br><br><b>3. 戻り値の範囲は <code>0...count</code>（<code>count</code> も有効な答え）</b><br><br>- <code>0</code> … 全要素が <code>target</code> 以上（<code>array[0] &gt;= target</code>）<br>- <code>n</code> … 全要素が <code>target</code> 未満（＝末尾に挿入すべき位置）<br>- <code>0 &lt; i &lt; n</code> … <code>array[i] &gt;= target</code> かつ <code>array[i-1] &lt; target</code><br><br>配列が空なら最初から <code>left == right == 0</code> でループを回らず <code>0</code> を返すので、特別handling 不要です。<br><br><b>4. <code>mid</code> を捨てる側の設計</b><br><br>「<code>&gt;= target</code> なら <code>right = mid</code>（残す）」と書くのがこの関数の肝です。<code>right = mid - 1</code> にすると候補を消してしまい、存在確認にspecial case が必要になります。<br><br><b>使い回し</b></p><pre><code>let xs = [1, 3, 3, 3, 5, 7, 9]
+
+lowerBound(xs, 3)   // 1  ← 3 以上の最初
+lowerBound(xs, 4)   // 4  ← 存在しない → 挿入位置（5 の位置）
+lowerBound(xs, 0)   // 0  ← 最小より小さい
+lowerBound(xs, 100) // 7  ← 最大より大きい = count
+
+// upper bound（target より大きい最初の位置）
+func upperBound&lt;T: Comparable&gt;(_ array: [T], target: T) -&gt; Int {
+    var left = 0, right = array.count
+    while left &lt; right {
+        let mid = left + (right - left) / 2
+        if array[mid] &lt;= target { left = mid + 1 } else { right = mid }
+    }
+    return left
+}
+
+// target の出現範囲と個数
+let i = lowerBound(xs, 3), j = upperBound(xs, 3)
+// i == j なら不在、個数は j - i
+print(xs[i..&lt;j])   // [3, 3, 3]
+print(j - i)       // 3
+
+// 二分探索での「存在チェック」
+func contains&lt;T: Comparable&gt;(_ array: [T], _ target: T) -&gt; Bool {
+    let i = lowerBound(array, target)
+    return i &lt; array.count &amp;&amp; array[i] == target
+}</code></pre><p><b>補足</b><br><br>- <b>標準ライブラリ</b>：<code>Collection</code> が <code>BinaryCollection</code> を満たせば <code>xs.lowerBound(3)</code> / <code>xs.upperBound(3)</code> が使えます（<code>Array</code> は対応）。自前で書くのは educational な場合や、<code>Comparable</code> の独自構造体など。<br>- <b>オーバーフロー</b>：<code>left + right</code> だと巨大な <code>Int</code> であぶれますが、Swift の <code>Int</code> はオーバーフローで trap するため <code>left + (right - left) / 2</code> にしておくと安全です（C/C++ 由来の习惯）。<br>- <b>計算量</b>：比較 <code>O(log n)</code>、空間 <code>O(1)</code>。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q15" value="L"> 左が良い</label>
+<label><input type="radio" name="q15" value="T"> 同じくらい</label>
+<label><input type="radio" name="q15" value="R"> 右が良い</label>
+</div></section><section class="pair" data-q="16">
+<h2>16 / 16</h2>
+<div class="task"><p>アプリの設定画面に「すべてのデータを消去」ボタンを付けたい。誤操作を防ぐ UI と、実装上の注意点を教えて。</p></div>
+<div class="cols"><div class="ans"><h3>左</h3><p><b>「すべてのデータを消去」設計ガイド</b><br><br><b>1. UI：誤操作を防ぐ層を積む</b><br><br>| 層 | 施策 | 備考 |<br>|---|---|---|<br>| 配置 | 設定画面下部の <b>&quot;Danger Zone&quot;</b> セクションに分離 | 他ボタンと罫線/ 여백で離す。ツールバーや画面右上に置かない |<br>| 入口 | 押しても即実行せず、<b>専用ダイアログ</b>を開く | <code>confirm()</code> ではなくカスタム <code>alertdialog</code> |<br>| 情報 | 消えるものの<b>実数値</b>を表示（件数・容量・最終更新） | 「プロジェクト 128件 / 1.2GB」など。開く前に数値を取得 |<br>| 確認 | <b>フレーズ入力</b>（<code>DELETE ALL DATA</code> をタイプ） | 入力が揃うまで送信ボタン disabled |<br>| 送信 | 送信中は disabled + spinner、<b>多重送信防止</b> | 二重タップ・Enter 連打対策 |<br>| 後始末 | 完了後に <b>root へ replace</b>（履歴を消す） | 戻るで「消えたのに一覧が残る」状態を防ぐ |<br>| 任意 | <b>猶予（soft delete + 7日で物理削除）</b> or Undo トースト | 復旧手段が欲しいならこれ。GDPR 対応にも効く |<br><br>アクセシビリティ：<code>role=&quot;alertdialog&quot;</code>、<code>aria-labelledby</code>、開いたら<b>「取消」にフォーカス</b>（Enter で誤爆しない）、<code>Esc</code> で閉じる、フォーカストラップ。<br><br>---<br><br><b>2. 実装例（React + TypeScript）</b><br><br><b>Danger Zone セクション</b></p><pre><code>// features/settings/DangerZone.tsx
+import { useState } from &quot;react&quot;;
+import { useClearAllData } from &quot;./useClearAllData&quot;;
+import { ConfirmClearDialog } from &quot;./ConfirmClearDialog&quot;;
+
+export function DangerZone() {
+  const [open, setOpen] = useState(false);
+  const { stats } = useClearAllData();
+
+  return (
+    &lt;section className=&quot;rounded-lg border border-red-300 p-4&quot;&gt;
+      &lt;h2 className=&quot;text-sm font-semibold text-red-700&quot;&gt;Danger Zone&lt;/h2&gt;
+      &lt;p className=&quot;mt-1 text-sm text-gray-600&quot;&gt;
+        すべてのプロジェクト・設定・キャッシュを削除します。元に戻せません。
+      &lt;/p&gt;
+      &lt;button
+        type=&quot;button&quot;
+        onClick={() =&gt; setOpen(true)}   // 開くだけ。即実行しない
+        className=&quot;mt-3 rounded bg-red-600 px-4 py-2 text-sm font-medium text-white&quot;
+      &gt;
+        すべてのデータを消去
+      &lt;/button&gt;
+
+      {open &amp;&amp; &lt;ConfirmClearDialog onClose={() =&gt; setOpen(false)} stats={stats} /&gt;}
+    &lt;/section&gt;
+  );
+}</code></pre><p><b>確認ダイアログ（フレーズ入力）</b></p><pre><code>// features/settings/ConfirmClearDialog.tsx
+import { useEffect, useRef, useState } from &quot;react&quot;;
+
+const PHRASE = &quot;DELETE ALL DATA&quot;;
+
+export function ConfirmClearDialog({ onClose, stats }: {
+  onClose: () =&gt; void;
+  stats: { projects: number; bytes: number };
+}) {
+  const [text, setText] = useState(&quot;&quot;);
+  const cancelRef = useRef&lt;HTMLButtonElement&gt;(null);
+  const { clear, status } = useClearAllData();
+  const busy = status === &quot;clearing&quot;;
+
+  useEffect(() =&gt; { cancelRef.current?.focus(); }, []);   // 取消を初期フォーカスに
+
+  return (
+    &lt;div
+      role=&quot;alertdialog&quot;
+      aria-modal=&quot;true&quot;
+      aria-labelledby=&quot;clear-title&quot;
+      className=&quot;fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4&quot;
+      onKeyDown={(e) =&gt; { if (e.key === &quot;Escape&quot; &amp;&amp; !busy) onClose(); }}
+    &gt;
+      &lt;div className=&quot;w-full max-w-md rounded-xl bg-white p-6&quot;&gt;
+        &lt;h3 id=&quot;clear-title&quot; className=&quot;text-lg font-semibold&quot;&gt;
+          すべてのデータを消去
+        &lt;/h3&gt;
+
+        &lt;ul className=&quot;mt-3 space-y-1 text-sm text-gray-700&quot;&gt;
+          &lt;li&gt;プロジェクト：&lt;strong&gt;{stats.projects}&lt;/strong&gt; 件&lt;/li&gt;
+          &lt;li&gt;データ容量：&lt;strong&gt;{(stats.bytes / 1024 ** 2).toFixed(1)}&lt;/strong&gt; MB&lt;/li&gt;
+        &lt;/ul&gt;
+
+        &lt;label className=&quot;mt-4 block text-sm&quot;&gt;
+          確認のため &lt;code className=&quot;rounded bg-gray-100 px-1&quot;&gt;{PHRASE}&lt;/code&gt; と入力してください
+          &lt;input
+            value={text}
+            disabled={busy}
+            onChange={(e) =&gt; setText(e.target.value)}
+            autoComplete=&quot;off&quot;
+            spellCheck={false}
+            className=&quot;mt-1 w-full rounded border px-3 py-2 font-mono&quot;
+          /&gt;
+        &lt;/label&gt;
+
+        &lt;div className=&quot;mt-5 flex justify-end gap-2&quot;&gt;
+          &lt;button
+            ref={cancelRef}
+            type=&quot;button&quot;
+            disabled={busy}
+            onClick={onClose}
+            className=&quot;rounded border px-4 py-2 text-sm&quot;
+          &gt;
+            キャンセル
+          &lt;/button&gt;
+          &lt;button
+            type=&quot;button&quot;
+            disabled={busy || text !== PHRASE}   // ← 完全一致でのみ有効
+            onClick={() =&gt; clear()}
+            className=&quot;rounded bg-red-600 px-4 py-2 text-sm text-white disabled:opacity-40&quot;
+          &gt;
+            {busy ? &quot;消去中…&quot; : &quot;消去する&quot;}
+          &lt;/button&gt;
+        &lt;/div&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+  );
+}</code></pre><p><b>実行ロジック（順序が命）</b></p><pre><code>// features/settings/useClearAllData.ts
+export function useClearAllData() {
+  const [status, setStatus] = useState&lt;&quot;idle&quot; | &quot;clearing&quot; | &quot;done&quot; | &quot;failed&quot;&gt;(&quot;idle&quot;);
+  const [stats, setStats] = useState({ projects: 0, bytes: 0 });
+
+  // 表示前に実数値を取得（失敗してもダイアログは開ける）
+  useEffect(() =&gt; {
+    getStats().then(setStats).catch(() =&gt; {});
+  }, []);
+
+  const clear = useCallback(async () =&gt; {
+    if (status === &quot;clearing&quot;) return;          // 多重実行ガード
+    setStatus(&quot;clearing&quot;);
+    try {
+      await api.clearAllData();                  // ① 正（DB/サーバ）を削除
+      await cache.clear();                       // ② ローカルキャッシュ・IndexedDB
+      await secureStorage.clear();               // ③ トークン等の Keychain/Keystore
+      await scheduler.cancelAll();               // ④ 通知・定期実行の解除
+      resetGlobalState();                        // ⑤ メモリ上の Store を初期化
+      router.replace(&quot;/onboarding&quot;);             // ⑥ 履歴を消して root へ
+      setStatus(&quot;done&quot;);
+    } catch (e) {
+      setStatus(&quot;failed&quot;);
+      reportError(&quot;clear_all_data&quot;, e);          // 監査ログ/クラッシュレポート
+    }
+  }, [status]);
+
+  return { status, stats, clear };
+}</code></pre><p>&gt; <b>順序の要点</b>：<code>Store → Cache → DB</code> の順に消すと、失敗時に「UI は空だが DB に残る」不整合が起きます。基本は <b>DB（正）を先に消し、その後にキャッシュを破棄</b>。<br><br>---<br><br><b>3. サーバ／DB 側の注意</b></p><pre><code>-- 単一トランザクションで原子性を担保（部分的消去を防ぐ）
+BEGIN;
+
+DELETE FROM events      WHERE user_id = $1;   -- 子 → 親 の順
+DELETE FROM documents   WHERE user_id = $1;
+DELETE FROM projects    WHERE user_id = $1;
+DELETE FROM settings    WHERE user_id = $1;
+DELETE FROM assets      WHERE user_id = $1;   -- ファイル/オブジェクトも
+
+COMMIT;</code></pre><p>- <b>外部キー</b>：<code>ON DELETE CASCADE</code> を張るか、明示的に削除順を固定。中途半端な残骸が最悪。<br>- <b>ファイル/オブジェクトストレージ</b>：DB だけ消して実ファイルが孤児になる。<code>DELETE</code> 後にバッチで回収、または <code>deleted_at</code> 付き論理削除＋保持期間後に物理削除。<br>- <b>冪等性</b>：2回押されても 2 回目も成功（=404 ではなく 200/204）で応答する。<br>- <b>大量データ</b>：同期リクエストだとタイムアウト。<code>202 Accepted</code> + job ID を返して進捗ポーリング or WebSocket。<br>- <b>オフライン対応</b>：サーバが正。オフライン中はボタンを無効化 or「再接続後に実行」を明示。<br>- <b>楽観的更新しない</b>：消去は optimistic update せず、完了応答を待ってから UI をリセット。<br>- <b>監査ログ</b>：<code>who / when / 消えた件数</code> を残す（本人以外の操作・バグ調査用）。<br>- <b>テスト</b>：空データで実行、二重実行、途中失敗（ロールバック）、消去後の再作成、キャッシュ再 warmup。<br><br>---<br><br><b>4. ネイティブ（</b></p></div><div class="ans"><h3>右</h3><p><b>1. UI 側:誤操作を防ぐ設計</b><br><br><b>基本は「二段階以上」+「破壊的操作らしさ」</b><br><br>| 手法 | 体感 | 向いているケース |<br>|---|---|---|<br>| 確認ダイアログ | 弱 | 復元できる/影響が小さい |<br>| 影響範囲を明示(件数表示) | 中 | 「投稿 1,204 件と画像 3.2GB を削除」 |<br>| 確認のため単語入力を要求(<code>DELETE</code>) | 強 | 完全消去・戻せない |<br>| 長押し 2 秒 | 強 | 袋小路にない、即実行したい |<br>| チェックボックス → ボタン有効化 | 中 | 複数項目から選ぶとき |<br><br><b>推奨構成(迷ったらこれ)</b></p><pre><code>設定画面
+├─ 通常項目...
+├─ ───────────────  ← 区切り
+└─ データを消去     ← 画面最下部、赤文字、アイコン付き
+        ↓
+   [ボトムシート or ダイアログ]
+   ・消去されるもの(箇条書き)
+   ・消去されないもの(例:アカウント/ログイン)
+   ・現在の件数
+   ・□ 理解しました
+   ・[キャンセル] [消去する](チェックで有効化)
+        ↓
+   進行中(全画面オーバーレイ・操作不可)
+        ↓
+   完了 → 初期状態へ</code></pre><p><b>細かいポイント</b><br><br>- <b>配置は画面下部</b>。iOS の Settings 的慣習。トップに置くとスクロール中に誤タップされやすい<br>- <b>ボタンは「消去」→「すべて消去」→「すべてのデータを消去」</b> と動詞を具体的に<br>- <b>確認ダイアログのデフォルトボタンを「キャンセル」</b> に(Enter/Tab で消去されないように)<br>- <b>実行中はボタン無効化 + ブロッキングオーバーレイ</b>(二重タップ・画面遷移防止)<br>- <b>可能なら取り消し余地</b>:ソフトデリート + 30 日猶予、または消去前に自動エクスポート<br>- <b>Web なら <code>window.confirm</code> ではなく自前 UI</b>(取り消し・件数表示を出せる)<br><br>---<br><br><b>2. 実装の注意点</b><br><br><b>① 削除対象を「1 箇所のレジストリ」に集める</b><br><br>散在すると必ず消し漏れが起きます。</p><pre><code>// data/erasableStores.ts
+export const ERASABLE_STORES = [
+  postsRepo,
+  draftsRepo,
+  imageCache,
+  searchHistoryRepo,
+  settingsRepo,        // 一部だけ残す場合は pick する
+] as const;</code></pre><p><b>② 実行順序を守る</b></p><pre><code>export async function clearAllData(userId: string) {
+  // 1. 書き込み元を止める(タイマー・同期・購読)
+  syncEngine.stop();
+  eventBus.emit(&#x27;data:clearing&#x27;);
+
+  // 2. 削除(子 → 親。FK 制約がある DB を考慮)
+  await db.transaction(&#x27;rw&#x27;, ALL_TABLES, async () =&gt; {
+    await db.images.where(&#x27;userId&#x27;).equals(userId).delete();
+    await db.posts.where(&#x27;userId&#x27;).equals(userId).delete();
+    await db.searchHistory.where(&#x27;userId&#x27;).equals(userId).delete();
+  });
+
+  // 3. ディスク/キャッシュ
+  await fs.remove(cacheDir);
+  await Keychain.deleteAll();   // 残したいトークンだけ再設定
+
+  // 4. メモリ上のストアをリセット ← 一番忘れる
+  postStore.reset();
+  settingsStore.resetToDefaults();
+}</code></pre><p><b>③ 見落としがちな「消し漏れ候補」</b><br><br>- [ ] SQLite / Room / Core Data の<b>テーブル単位</b>と<b>行単位</b>(行削除だと AUTOINCREMENT や VACUUM 残骸)<br>- [ ] <b>ファイルキャッシュ・画像・一時ファイル</b>(サイズ表示するならここ)<br>- [ ] <b>Keychain / SharedPreferences / MMKV / UserDefaults</b><br>- [ ] <b>Redux/Zustand/Pinia などのメモリストア</b>(DB 消しても画面に残る)<br>- [ ] <b>Query キャッシュ</b>(React Query / SWR / Room の Flow)→ <code>queryClient.clear()</code><br>- [ ] <b>通知の許可・ローカル通知の予約</b><br>- [ ] <b>検索履歴・最近使った項目・ドラフト</b><br>- [ ] <b>サーバー側</b>(マルチデバイスなら再ログイン時に復活する)<br><br><b>④ 「ログインは維持するのか?」を先に決める</b><br><br>ここが仕様を決め打ちしないと後で揉めます。<br><br>- <b>A: アプリ内データだけ消す</b>(ログイン維持、再オンボーディング)→ トークン/Keychain を残す<br>- <b>B: ログアウトも兼ねる</b> → 消去後に必ずログイン画面へ<br><br><b>⑤ 状態遷移と画面</b></p><pre><code>// 消去完了後の遷移を明示する
+await clearAllData(userId);
+queryClient.clear();
+navigation.reset({ index: 0, routes: [{ name: &#x27;Onboarding&#x27; }] });</code></pre><p><code>navigateBack()</code> だと<b>消えた前の画面がスタックに残り、存在しないデータを表示</b>します。<code>reset</code> を使うこと。<br><br><b>⑥ 失敗時の扱い</b><br><br>- 削除は<b>冪等</b>に(<code>WHERE userId = ?</code> 前提、存在しなくても成功)<br>- 途中失敗で「半分消えた」状態になる → <b>トランザクション</b>か、<b>再実行で完走する</b>設計<br>- ファイル削除の失敗は握りつぶしてよいが、<b>DB 削除の失敗は報告</b>する<br>- 完了前に killed されたら? → 起動時に整合性チェック<br><br><b>⑦ その他</b><br><br>- <b>ログに PII を出さない</b>(「user 山田太郎 の 1200 件を削除」→ ID のみ)<br>- <b>アナリティクス</b>:押下 / 確認 / 完了 / 失敗 を計測<br>- <b>テスト</b>:シード 100 件投入 → 消去 → <b>全テーブル・キャッシュディレクトリが空であること</b>をアサート<br>- <b>デバッグ用</b>:消去後に <code>SELECT COUNT(*)</code> を走査して 0 を確認するチェックを CI に入れる<br><br>---<br><br><b>3. 確認ダイアログの実装例(React Native)</b></p><pre><code>function ClearAllDataSheet() {
+  const [checked, setChecked] = useState(false);
+  const [running, setRunning] = useState(false);
+  const stats = useDataStats(); // { posts: 1204, images: &#x27;3.2GB&#x27; }
+
+  const onClear = async () =&gt; {
+    setRunning(true);
+    try {
+      await clearAllData(userId);
+      queryClient.clear();
+      navigation.reset({ index: 0, routes: [{ name: &#x27;Onboarding&#x27; }] });
+    } catch (e) {
+      Alert.alert(&#x27;消去できませんでした&#x27;, &#x27;再度お試しください&#x27;);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    &lt;BottomSheet isOpen={open} onClose={() =&gt; setRunning(false /* 実行中は閉じない */)}&gt;
+      &lt;Text style={styles.title}&gt;すべてのデータを消去&lt;/Text&gt;
+      &lt;Text&gt;・投稿 {stats.posts} 件 / 画像 {stats.images}&lt;/Text&gt;
+      &lt;Text&gt;・下書き、検索履歴、設定&lt;/Text&gt;
+      &lt;Text style={styles.keep}&gt;※ ログイン状態は保持されます&lt;/Text&gt;
+
+      &lt;Checkbox checked={checked} onChange={setChecked} label=&quot;理解しました&quot; /&gt;
+
+      &lt;Button
+        title=&quot;消去する&quot;
+        variant=&quot;destructive&quot;
+        disabled={!checked || running}
+        onPress={onClear}
+      /&gt;
+      &lt;Button title=&quot;キャンセル&quot; disabled={running} onPress={close} /&gt;
+
+      {running &amp;&amp; &lt;BlockingOverlay label=&quot;消去しています...&quot; /&gt;}
+    &lt;/BottomSheet&gt;
+  );
+}</code></pre><p>---<br><br><b>まとめ:</b> UI は「下部配置 + 影響範囲明示 + チェックで有効化 + 実行中ブロック」、実装は「レジストリ集約 + トランザクション + メモリストア/キャッシュのリセット + <code>navigation.reset</code>」。この 4 つが抜けると 9 割の事故になります。<br><br>どのスタック(iOS / Android / RN / Web)か教えてもらえれば、その形に落としたコードを出します。</p></div></div>
+<div class="vote">
+<label><input type="radio" name="q16" value="L"> 左が良い</label>
+<label><input type="radio" name="q16" value="T"> 同じくらい</label>
+<label><input type="radio" name="q16" value="R"> 右が良い</label>
+</div></section>
+<div class="done"><button id="go">結果のコードを出す</button><span id="left"></span><span id="code"></span></div>
+</main><script>
+document.getElementById('go').onclick=()=>{const a=[];let miss=0;for(let q=1;q<=16;q++){const c=document.querySelector('input[name=q'+q+']:checked');if(c)a.push(q+c.value);else miss++;}
+document.getElementById('left').textContent=miss?('未回答 '+miss+' 問 — '):'';document.getElementById('code').textContent=a.join(' ');
+if(navigator.clipboard)navigator.clipboard.writeText(a.join(' ')).catch(()=>{});};
+</script></body></html>

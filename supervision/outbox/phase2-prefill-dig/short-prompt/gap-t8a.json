@@ -1,0 +1,128 @@
+[
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 200.859,
+  "wall_ms": 208.49925000220537
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 147.509,
+  "wall_ms": 159.11829203832895
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 165.968,
+  "wall_ms": 175.36387499421835
+ },
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 188.693,
+  "wall_ms": 201.6574169974774
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 170.886,
+  "wall_ms": 187.96858401037753
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 170.724,
+  "wall_ms": 183.45858302200213
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 157.833,
+  "wall_ms": 170.9347500000149
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 144.275,
+  "wall_ms": 159.65162497013807
+ },
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 184.14,
+  "wall_ms": 199.32262500515208
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 216.327,
+  "wall_ms": 231.61112499656156
+ },
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 183.272,
+  "wall_ms": 197.18299998203292
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 173.821,
+  "wall_ms": 198.35658400552347
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 146.047,
+  "wall_ms": 162.2430839925073
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 138.463,
+  "wall_ms": 150.89929103851318
+ },
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 179.951,
+  "wall_ms": 198.19808303145692
+ },
+ {
+  "gap": 0.05,
+  "size": 20,
+  "prompt_n": 33,
+  "prompt_ms": 163.603,
+  "wall_ms": 175.845334015321
+ },
+ {
+  "gap": 0.05,
+  "size": 4,
+  "prompt_n": 17,
+  "prompt_ms": 149.376,
+  "wall_ms": 164.4736670423299
+ },
+ {
+  "gap": 0.05,
+  "size": 10,
+  "prompt_n": 23,
+  "prompt_ms": 168.983,
+  "wall_ms": 180.81558303674683
+ }
+]

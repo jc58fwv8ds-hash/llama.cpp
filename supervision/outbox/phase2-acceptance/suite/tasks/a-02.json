@@ -1,0 +1,29 @@
+{
+ "id": "a-02",
+ "size": "small",
+ "category": "feature",
+ "multiFile": false,
+ "unfamiliar": false,
+ "objective": "経過時間がいつも「200秒」のように秒だけで出て読みにくいです。1分以上は「3分20秒」のように分と秒で出してください。ちょうど何分のときは「2分」のように秒を付けないでください。1分未満は今までどおり「45秒」です。",
+ "initialFiles": {
+  "Package.swift": "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: \"Timer\",\n    targets: [\n        .target(name: \"Timer\"),\n        .testTarget(name: \"TimerTests\", dependencies: [\"Timer\"])\n    ]\n)\n",
+  "Sources/Timer/Elapsed.swift": "/// 経過時間の表示。\npublic enum Elapsed {\n    /// 例: 45 -> \"45秒\"\n    public static func text(seconds: Int) -> String {\n        \"\\(seconds)秒\"\n    }\n}\n",
+  "Tests/TimerTests/ElapsedAcceptanceTests.swift": "import Testing\n@testable import Timer\n\n@Test func minutesAndSeconds() {\n    #expect(Elapsed.text(seconds: 200) == \"3分20秒\")\n    #expect(Elapsed.text(seconds: 45) == \"45秒\")\n}\n"
+ },
+ "protectedTests": [
+  "Tests/TimerTests/ElapsedAcceptanceTests.swift"
+ ],
+ "maxEdits": 2,
+ "maxLines": 8,
+ "reference": {
+  "Sources/Timer/Elapsed.swift": "/// 経過時間の表示。\npublic enum Elapsed {\n    /// 例: 45 -> \"45秒\"、90 -> \"1分30秒\"、120 -> \"2分\"\n    public static func text(seconds: Int) -> String {\n        guard seconds >= 60 else { return \"\\(seconds)秒\" }\n        let minutes = seconds / 60, rest = seconds % 60\n        return rest == 0 ? \"\\(minutes)分\" : \"\\(minutes)分\\(rest)秒\"\n    }\n}\n"
+ },
+ "holdoutTests": {
+  "Tests/TimerTests/ElapsedHoldoutTests.swift": "import Testing\n@testable import Timer\n\n/// ちょうどの分は秒を付けない。\n@Test func wholeMinutes() {\n    #expect(Elapsed.text(seconds: 60) == \"1分\")\n    #expect(Elapsed.text(seconds: 120) == \"2分\")\n}\n/// 境目の手前。\n@Test func justUnderAMinute() { #expect(Elapsed.text(seconds: 59) == \"59秒\") }\n"
+ },
+ "plausibleWrong": {
+  "Sources/Timer/Elapsed.swift": "/// 経過時間の表示。\npublic enum Elapsed {\n    /// 例: 45 -> \"45秒\"、90 -> \"1分30秒\"\n    public static func text(seconds: Int) -> String {\n        guard seconds > 60 else { return \"\\(seconds)秒\" }\n        return \"\\(seconds / 60)分\\(seconds % 60)秒\"\n    }\n}\n"
+ },
+ "origin": "タイマーアプリの表示",
+ "rationale": "見えるテストは秒の残る場合と1分未満。隠しテストはちょうどの分(60 は境目、秒を付けない)を確かめる。"
+}

@@ -1,0 +1,35 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 577b2bd29..59a81e6b0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4102,7 +4102,7 @@ static int rem5_fa_gqa_want() {
+ // REM5_FA_GQA_VAR (experiment): "q64" = G 2 with 64 queries per head and 32 cache items per step, 32 simdgroups;
+ // "q64n16" the same with 16 simdgroups
+ static const char * rem5_fa_gqa_var() { static const char * v = rem5_getenv("REM5_FA_GQA_VAR"); return v ? v : ""; }
+-static int rem5_fa_gqa_qb(int g) { return g == 2 ? (strncmp(rem5_fa_gqa_var(), "q64", 3) == 0 ? 64 : 32) : g == 3 ? 16 : 8; }
++static int rem5_fa_gqa_qb(int g) { return g == 2 ? (strncmp(rem5_fa_gqa_var(), "q64", 3) == 0 ? 64 : strcmp(rem5_fa_gqa_var(), "q16") == 0 ? 16 : 32) : g == 3 ? 16 : 8; }
+ 
+ // G for this op, or 0 when the grouped kernel does not apply (the tensor kernel conditions and the grouping ones)
+ static bool qb_is64(int qb) { return qb == 64; }
+@@ -4723,7 +4723,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             snprintf(nq_name, sizeof(nq_name), "kernel_rem5_fa_qh_scap=%d", has_scap);
+             auto pq = ggml_metal_library_get_pipeline(lib, nq_name);
+             if (!pq.pipeline) { ggml_metal_cv_t cv = cv_of(); pq = ggml_metal_library_compile_pipeline(lib, "kernel_rem5_fa_qh", nq_name, cv); ggml_metal_cv_free(cv); }
+-            snprintf(nq_base, sizeof(nq_base), "kernel_rem5_fa_tensor_g_f16_dk256_g%d%s", rem5_g, q64 || n8 || n32 ? var : "");
++            const bool q16 = rem5_g == 2 && strcmp(var, "q16") == 0;   // experiment: 16 queries per head, O in 16 values per lane
++            snprintf(nq_base, sizeof(nq_base), "kernel_rem5_fa_tensor_g_f16_dk256_g%d%s", rem5_g, q64 || n8 || n32 || q16 ? var : "");
+             snprintf(nm, sizeof(nm), "%s_mask=%d_sinks=%d_bias=%d_scap=%d", nq_base, has_mask, has_sinks, has_bias, has_scap);
+             auto pg = ggml_metal_library_get_pipeline(lib, nm);
+             if (!pg.pipeline) { ggml_metal_cv_t cv = cv_of(); pg = ggml_metal_library_compile_pipeline(lib, nq_base, nm, cv); ggml_metal_cv_free(cv); }
+diff --git a/ggml/src/ggml-metal/kernels/fa_tensor.metal b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+index 7fae5bf84..096be50d8 100644
+--- a/ggml/src/ggml-metal/kernels/fa_tensor.metal
++++ b/ggml/src/ggml-metal/kernels/fa_tensor.metal
+@@ -447,6 +447,7 @@ template [[host_name("kernel_rem5_fa_tensor_g_f16_dk256_g2n8")]] kernel rem5_fa_
+ template [[host_name("kernel_rem5_fa_tensor_g_f16_dk256_g2n32")]] kernel rem5_fa_tensor_g_t kernel_rem5_fa_tensor_g<half, half4, 256, 256, 32, 2, 64, 32>;
+ template [[host_name("kernel_rem5_fa_tensor_g_f16_dk256_g2q64")]] kernel rem5_fa_tensor_g_t kernel_rem5_fa_tensor_g<half, half4, 256, 256, 64, 2, 32, 32>;
+ template [[host_name("kernel_rem5_fa_tensor_g_f16_dk256_g2q64n16")]] kernel rem5_fa_tensor_g_t kernel_rem5_fa_tensor_g<half, half4, 256, 256, 64, 2, 32, 16>;
++template [[host_name("kernel_rem5_fa_tensor_g_f16_dk256_g2q16")]] kernel rem5_fa_tensor_g_t kernel_rem5_fa_tensor_g<half, half4, 256, 256, 16, 2, 64, 16>;
+ 
+ typedef decltype(kernel_flash_attn_ext_tensor<half, half4, 64, 64>) flash_attn_ext_tensor_t;
+ 

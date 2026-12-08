@@ -1,0 +1,112 @@
+- Created kernel_appl_t32mm_iq2_s: same arithmetic as iq2_xxs but with 106-byte block (256 rows), 1056 bytes per tile, 33 bytes per row
+- Updated appl_t32_eligible() to accept GGML_TYPE_IQ2_S
+- Updated kernel name selection to use "kernel_appl_t32mm_iq2_s_4_r%d" for iq2_s
+- All other paths (t32mv, t32i8, t32mx, t32mo, t32rc) already use the same helper functions, so they work for iq2_s automatically
+- [2026-12-05 new session] git status: M ggml-metal-ops.cpp (4 lines), M mul_mm.metal (+92/-?), ?? supervision/ -> matches handoff. df /: 132Gi free. swap used 756M.
+- [diff review] STOP before build. Uncommitted diff is not a working iq2_s T32 and also breaks default iq2_xxs: (1) kernel_appl_t32_pack_iq2_xxs renamed to _iq2_s (device.m:1528 still calls _iq2_xxs) with wrong sizes 33/1056 (block_iq2_s is 82 B); (2) APPL_T32MV instantiations duplicated; (3) kernel_appl_t32mm_iq2_xxs header replaced by a non-compiling stub (indexes uint2 by lane, uses iq2xxs grid), old body left orphaned at mul_mm.metal:2066; (4) appl_t32_eligible accepts IQ2_S with no switch, so iq2_s weights would be packed/decoded as iq2_xxs.
+- Proper iq2_s T32 needs a new layout (per row per 32-sub-block: 4 qs + 4 sign + qh + scale bytes, not uint2) plus pack/host/mv/mm variants -> new design, not a fix. Waiting for user decision (discard diff and reimplement, or stop). No build, no measurement done.
+- [user decision] discard diff and reimplement. Reverted both files to HEAD (old diff saved in scratchpad). df 131Gi free.
+- [impl] REM5_T32S (default off): iq2_s T32 layout 2624 B/tile-block (same size as 32x82, in place); kernels pack/t32mv/t32mx/quant_w_t32 for iq2_s; host: convert(type), unpack, get/set_tensor, args block size. Building.
+- [build] OK. mmcheck iq2_s 17408x5120 NMSE T32S=1 == T32S=0 at N=1,2,8,16,64,128 (7.01e-4..1.83e-3). swap used 756M -> 2159M during build; watching.
+- [measure] mmcheck 17408x5120 iq2_s: N=1 501->368us, N=8 614->558us (3 reps). fwd 8 rows d4096 (other llama-server resident): 251.0->248.8 ms. swap 2.13G->2.75G then flat.
+- [STOP measuring] swap 2.6G -> 5.2G during ub1024 KLD run (other llama-server ~10GB resident). Model runs stopped. Found: ub1024 T32S=1 PPL 6.1204 vs T32S=0 6.1044 (top-1 vs kld_base 94.42% vs 94.81%) -> prompt path not identical, cause open. ub8: on vs off top-1 100%, max KLD 5.6e-5.
+- [report] report-g4-iq2s-20261204.md written. fwd gain within noise -> stop per kickoff. Open: ub1024 mismatch. Nothing committed.
+- [2026-12-05 rem5 Qwen4 phase1] start swap 1847M. Qwen4 GGUF arch = qwen4exp, already in rem5 (base 3b4d6ab). Only blocker: pre-tokenizer 'qwen4'.
+- [port] src/llama-vocab.cpp: 'qwen4' -> QWEN35 pre, ignore_merges=true (same as ref 4066b9d). qwen4exp.cpp: n_layer 40 -> 35B_A3B label. Not ported: MTP nextn.hnorm fix (whole-RMS vs per-stream), only matters with MTP. build-m5 build OK.
+- [measure] llama-server ctx 8192, temp 0: tg rem5 30.19 vs ref 30.96 t/s; pp 2481 tok rem5 572 vs ref 562 t/s. Tokenizer ids identical. KLD ctx512: rem5 vs ref 0.028 (top1 94.4%), self noise floor 0.013 (97%).
+- [STOP measuring] swap 1847M -> 4170M during ref llama-perplexity ctx 4096 (3 GB logits). Model runs stopped. Not done: kernel timing, Saluki regression run, ctx 4096 KLD (QSA path).
+- [analysis] decode reads ~2.96 GiB/token: dense Q8_0 2.26 GiB (76%), experts 0.60 GiB. ~96 GB/s = ~60% of M5 BW. PLE table Q5_0 13.1 GiB.
+- [report] report-rem5-qwen-phase1-20261205.md written. Nothing committed. Waiting for user.
+- [resume 2026-12-05] swap guard limit 3847M (start 1847 + 2G), max seen 2101M. Saluki ub8 KLD with REM5_MM_I8=1 REM5_T32S=0: PPL 6.075807, top1 99.853%, max 1.56e-4 = identical to G4. Without REM5_MM_I8: 6.075838 (env difference, not regression).
+- [user decision] Saluki work stopped, (b) ctx4096 KLD dropped, (c) minimal, go to phase 2 = Q8_0 mat-vec.
+- [measure] temp probe (removed): skipping Q8_0 mv N=1 -> 76.6 t/s; Q8_0 mv = 19.8 ms of 32.8 ms/token. Big (>=4MiB) 15.1 ms ~126 GB/s, small 5.5 ms ~96 GB/s. Practical BW ceiling ~129 GB/s (f16/q8_0/q4_K/q6_K mmcheck 65536x4096).
+- [phase2] REM5_Q8MV_NSG=-1 (default off): simdgroups per TG from K (K=256 -> 1, 512 -> 2). Bit-identical (idle sgs added 0). tg +1.8..2.6% (bench 30.54->31.33, 30.92->31.47; server 30.29->30.83). REM5_Q8MV_NR0=4/8: no gain. Big Q8_0 at BW ceiling.
+- [report] appended to report-rem5-qwen-phase1-20261205.md. Nothing committed.
+- [default] REM5_Q8MV_NSG=-1 is now default (0 = old fixed 4). Rebuilt.
+- [user decision] MTP postponed (hnorm fix already ported+built). Dig order: prefill, remaining 8ms, PLE page-in, QSA numerics, ANE, upstream gap.
+- [prefill] llama-bench default best: pp512 714 / pp2048 676. REM5_MM_I8=1 slower (645/648). ub1024/2048 slower (pp2048 592/412). depth: rem5 pp512 665/530/419 at d0/2048/6144 vs ref 691/536/431; tg 30.43/29.78/29.67 vs ref 31.10/30.08/30.59.
+- [probe] TEMP REM5_PROBE_SKIP (skip encoding by op[:type][@rows]) added to ggml-metal-ops.cpp, to be removed. Sweep d0/d6144 running. Early: skip BF16 mul_mat (indexer q/k proj, 28 MiB) -> pp +14%, tg +3% => suspect slow BF16 path. Skip F32 mul_mat (router) +22% is confounded (routing collapses).
+- [PLE] per_layer_token_embd is TENSOR_READ_LAZY (mmap, host get_rows, llama_prefetch on 16 rows/token).
+- [ANE] only wired for qwen35 dense FFN/attn; Qwen4 dense FFN = shexp (512 wide) only.
+- [sweep] op-skip sweep d0/d6144 done (probe removed later). Caveat: skipping data-dependent ops (router, indexer, top-k) inflates gains.
+- [A rejected] QSA short-ctx shortcut: dense path broke accuracy (PPL 4.46 / 110 at ub1); all-pools variant bit-identical but no speed gain. Both removed.
+- [B] FA for QSA prefill used sparse vec path (G 0). REM5_FA_SPARSE_MAXQ=8 (default off) -> dense tensor G=2: pp512 d2048 515->669 (+30%), d6144 416->587 (+41%). Accuracy at ctx 4096 NOT verified.
+- [STOP] swap guard abort during ctx4096 KLD (4443M, 4720M > 3847M). All model runs stopped. Swap now 4137M. Probe removed, rebuilt. Report appended. Waiting for user.
+- [B verified] ctx2560 1 chunk: MAXQ=8 vs ref KLD 0.0242 (default 0.0231), direct vs default 0.0188 top1 96.7%. server longprompt pp 583->674. default still off, ask user.
+- [2,3,4,6] decode: ~2257 kernels/1300 barriers per token; HC mix 6-stage chain x2/layer; fusion candidates (a)(b). PLE page-in not a bottleneck. QSA numerics ok (ctx2560 KLD 0.023). Upstream gap = chunked command-buffer commit: REM5_CB_CHUNK=256 tg +1.3%, bit-identical. default off, ask.
+- [5 ANE, STOPPED] shexp512 +3.1% d0 / +2.3% d4k; z-on-ANE (late join) +2.5%/+2.7%; both +4.9%/+3.7%, KLD 0.041. Even splits of projections lose (-0.4..-4.2%). QSA attn on ANE loses to GPU dense FA. Decode: no case (bandwidth + 0.4 ms/eval). Block scales refused by compiler; KCH=8 KLD 0.037->0.033 but 8x slower. Swap guard abort at KCH=32 (4156M > 3847M); swap now 4133M. All default off, uncommitted. Waiting for user.
+- 2026-12-06 既定オン：REM5_FA_SPARSE_MAXQ=8、REM5_CB_CHUNK=256、ANE（共有エキスパート 512 + z、qwen4exp は ANE 512 行が既定）。pp512 +4.8%、tg 0〜−1%、KLD 0.037。⑦ 実測済み（無損失の階層化は割に合わない）、⑧ 実測済み（freq が最良、50% 残しで KLD 0.03〜0.06、既定にしない）、⑨ 設計を登録。次：掘り残し（デコードの融合、深い所での top-k）→ MTP。
+- 2026-12-06 掘り残し：HC の 1/hc（効果なしで戻した）、HC 融合の上限は約 3%（重みの読み出しが本体、着手しない）、深い所は top-k ではなく索引の取り出し（32K で 1.0 ms、候補として登録）。MTP：tg +1〜27%（受理率次第）、pp −15%。MTP 測定中にスワップが上限を超えて（3884 MB）停止。
+- 2026-12-06 [user decision] MTP：既定にせず、サポート対象のオプションにもしない（検証対象から外す）。nextn.hnorm の修正は残す。掘りリストに ⑩ エキスパートの Hot/Cold 階層化を追加（偏りの測定→見積もり→見合えば常駐から外す）。⑩ に着手。
+- 2026-12-06 ⑩：偏りは文章ごとには強いが、種類で入れ替わる（固定 50% の当たり 0.73〜0.90）。75% 常駐で 4.8 GiB 空くが、速くはならず、生成もプロンプト処理も遅くなる。試作には進まない。
+- 2026-12-06 ①REM5_IDX_DIRECT（ggml_lightning_indexer_rows、CPU/Metal、他は supports_op で拒否）：完全に同一、tg d32768 +2.2%、浅い所は差なし。既定オフ。②output.weight：Q6_K +3.3%（KLD +0.0001）、Q5_K +4.9%（KLD +0.0018）、Q4_K は除外。型と配り方は判断待ち。
+- 2026-12-06 [user decision→done] REM5_IDX_DIRECT 既定オン（test-backend-ops に行番号の形を追加、222件通過）。output.weight は読み込み時に Q5_K（REM5_OUT_TYPE、load_tensors_requant、no_alloc 対応）：KLD は試作と同一 0.038939、tg +4.7%、読み込み +2.2 s、GPU 常駐 −182 MiB。試作ファイル削除。未コミット。
+- 2026-12-06 HC 重みの再量子化（REM5_HC_TYPE、既定オフ）：Q6_K で KLD 0.039→0.102、Q5_K 0.146、Q4_K 0.472。採らない。スワップ 3817 MB で速度は測らず。次：⑨ 永続 KV ストアの実装。
+- 2026-12-06 ⑨ 実装：llama-server に --cache-disk / --cache-disk-size / --cache-disk-min / --checkpoint-every（すべて既定オフ）。再起動後に SSD から復元：6.5K プロンプト 9.0 s→76 ms、出力は完全一致。途中まで同じプロンプトは 4096 の時点から再開（7.3 s→1.7 s、一致）。容量超過での削除は未試験。未コミット。
+- 2026-12-06 ⑨ 残り：指紋にビルドと REM5_* 設定（REM5_IDX_DIRECT=0 で 0 件になるのを確認）。ブロックハッシュの連鎖（256 トークン、候補 1/2 件、0.016 ms）。LRU 削除の実稼働（800 MiB 上限で、最も前に使った P2 を削除、最近復元した P1 は残る）。部分一致は SSD と RAM の復元で完全一致。新規との差はバッチの区切りによる（既存と同じ性質）。⑧の実験フックに宣言を付けて警告を消した。
+- 2026-12-06 ローカルにコミット 38dbcf4（branch rem5、push なし）。supervision/ は従来どおりコミット対象外。
+- 2026-12-06 フェーズ2開始。節目1：組み込みの実装計画（report-rem5-qwen-phase2-20261206.md）。Factory のコーディング枠は Backburner（splash、8080、OpenAI 互換）。アプリのソースは手元になく、改造なしで繋ぐ案 A（8080 差し替え）/B（HARNESS_OPENAI_COMPATIBLE_URL）を手順0の偽サーバ確認で選ぶ。決定待ち：画像付き呼び出し（45件）、確かめる役（Ollama 35B は同時常駐不可）、アプリ改造の扱い。
+- 2026-12-06 節目1改訂：判断（アプリ改造あり／画像付き以外は Qwen4／画像付きは Saluki／確かめる役は Qwen4）を受けて手順0をソースで実施。HARNESS_OPENAI_COMPATIBLE_URL は Backburner に効かない。Qwen4 は Strata と同じ型の第3 backend（rem5、8088）でアプリのコーディネータに載せる。PictureCheck は画像の中身を見るので、画像付きの要求を送る直前に Saluki へ付け替える案。roles.checker はコードから呼ばれておらず、確かめる役は編集モデルと同じ。実プロンプトは最大 18.5K トークン＋出力上限 16K で、文脈は 48K。確認：0.9.249 との差、補助 Mac の 8B の扱い。
+- 2026-12-06 mmproj 調査と試作：AtomicChat の無検閲版リポジトリに素のモデル由来の mmproj（F16 899 MB／BF16）があり、F16 を取得（sha256 一致）。projector は qwen3vl_merger で rem5 の mtmd が対応済み、qwen4exp も画像の埋め込みを受けられる（IMROPE、PLE の image_token_id）。--mmproj で画像入力が通った（図形・日本語の画面写真と赤の書き込みを正しく読む。プリフィル約 1.7 s、文字だけの出力は mmproj の有無で完全一致）。計画を全呼び出し Qwen4（mmproj 付き）に寄せ、Saluki は visionModel 鍵で戻せる予備にする。画像判定の質は受入検証で Saluki と並べて確かめる。
+- 2026-12-06 実装1：scripts/rem5/serve.sh・install.sh（~/rem5-serve、8088、ctx 49152、mmproj、REM5_* を消す、他の大型モデルと排他、スワップ見張り）。mmproj を載せると永続 KV の get_tokens() が abort する不具合を見つけて修正（c38352ce7）。実呼び出しの再生：最大の編集 19.2K 入力で 310 s（Saluki は 175 s）、2番目は 298 s（Saluki 423 s）。3本目でスワップ 5,593 MB（起動時＋2,429）となり見張りが停止。測定は中断。原因は RAM のプロンプトキャッシュ（4 GiB）と SSD 書き込み時の状態の写し。対策案：--cache-ram を約 1 GiB に下げる、書き込みで写さない。
+- 2026-12-06 実装2（734b2748e）：SSD 書き込みは状態を shared_ptr で共有し、写さない。RAM 上限超えの状態も SSD に渡す（元は飛ばしていた）。--cache-ram 1024。再生5件でスワップ停止なし（最大 開始時＋1,945 MB、前回は3本目で＋2,429 で停止）。最大の編集の2回目は SSD から 19,180 トークン復元（プリフィル 30.4 s→0.1 s）。貪欲の出力はキャッシュなし・RAM・SSD・再起動後で完全一致。余裕は小さい（上限まで約 100 MB）。次はアプリ側の変更。
+- 2026-12-06 実装3（アプリ、local-factory-for-mac rem5-qwen4、ee145bc・62658be、push なし）：
+  - rem5:<gguf> を第3の大型モデルにした（8088、Rem5Server が ~/rem5-serve/serve.sh を起動・停止、コーディネータで排他）。
+  - 編集の流れが選択と無関係に既定の 27B を起動していた既存の不具合を直した。
+  - VisionRoute（カタログの visionModel で、画像付きだけ Saluki に戻せる。既定はなし）を足した。
+  - config/purpose-models.json に qwen4-35b-rem5 を足し、roles の large と checker に当てた。このファイルはコミットしていない。
+  - swift test は 540 件すべて通過。実機テスト（起動・文字・赤い画像・停止）も通過。
+  - 次は 0.9.250 のパッケージと導入、用途の選択の切り替え、アプリからの通し確認。いずれも了承待ち。
+- 2026-12-06 実装4：0.9.250 を導入（0.9.249 は残置）。文章作成と会話を qwen4-35b-rem5 に切り替え。アプリの画面から確認した：
+  - 会話：正しく答えた。
+  - 画像付きの会話：初めはモデルを呼ぶ前にアプリが断った。ローカル GGUF は画像を読めないと判定されていた。0.9.249 でも同じ。カタログの seesPictures で直した（866c934、541 件通過）。作り直した後は、図形と文字を正しく読んだ。
+  - コード編集：編集の流れが Qwen4 で通った。ただし出来たコードには ArraySlice の添字の誤りがあり、アプリのテストでは捕まらない。
+  - 22:27 スワップの見張りが作動（4,188 > 4,132 MB）。小さな呼び出しの最中で、SSD 復元とは関係がない。アプリが自動で起動し直し、作業は完了した。
+  - 起動し直すたびに上限が上がる点と、ログの上書きを見つけた。見張りの基準は判断待ち。
+- 2026-12-06 フェーズ2 実装5：
+  - 見張りをサーバー自身のフットプリントに変えた（7,168 MB、rem5 240a5aeff）。待機時 2.8 GB、実測の最大 4.7 GB。
+  - アプリはサーバーのログを追記するようにした（2928f63、0.9.251、542 件通過、実機の試験も通過）。
+  - 受入検証（7 課題 × 2 回、エージェントループ経由と隠しテスト）：Qwen4 は 13/14 で偽りの成功 0。Saluki は 5/14 で偽りの成功 1。Qwen4 を採用してよい。
+  - KV の再利用は、小さな呼び出しでは 11%。長い入力では大きく効く（36.8K を 1.1 s で復元）。EoCC は mightyCode 側だけ。
+  - 運用文書 scripts/rem5/README.md（79443d200）。
+  - 会話の注意書きの位置を直す改善案は判断待ち。
+- 2026-12-07 フェーズ2 実装6：
+  - 会話の窓を段階式にした（アプリ 4461f58）。
+  - 実機の 16 ターンの会話で、読み直しは 30,602 → 16,512 トークン、読み込み時間は 55.1 → 27.6 s。最初の発言の内容は新旧とも正しく答えた。
+  - 診断を訂正した：原因は注意書きの位置ではなく、窓のずらし方だった。測った数字は訂正後の診断と一致した。
+  - スワップが戻らない原因は、モデルに押し出されたほかのアプリのページ。起点に戻るまで 30 分〜4 時間かかった。
+  - サーバー自身のピーク（会話 4.4 GB、最大 4.7 GB）から、見張りの上限を 6,656 MB に再設定した（rem5 18bfb4663）。
+  - 0.9.252 を入れた。
+  - 次は制作側の画面を、先に測ってから直す。
+- 2026-12-07 フェーズ2 実装7（制作側の画面）：
+  - 測ったところ、再利用は 0/35,963 トークンだった。システム指示が最新の指示を引用していて、このサーバーは途中から再開できないため。
+  - 毎ターン変わる部分を最新の発言の後ろへ移した（341f477）。
+  - 同じ台本で、読み直しは 17,826 トークン（−50%）、読み込み時間は 64.7 → 29.4 s。思い出しは正しく、口調はほぼ同じ。
+  - 0.9.253 を入れた。
+  - 接続フォルダがある場合は、まだ測っていない。
+- 2026-12-07 接続フォルダ付きの制作側を測った（12 ターン、13 ファイル・48K 文字）。
+  - ソースが同じターンは 12.6〜14.9K トークンを再利用し、読み直しは 1.2〜1.9K だった。
+  - ソースを絞るターンと、言い直しのターンだけ読み直しになった（計 8.3K トークン、約 15 s）。その次のターンは SSD から 0.5 s で戻った。
+  - 変更はしていない。
+  - スワップは +3.0 GB で、開始＋2GB を超えた。サーバ自身のピークは 4,352 MB。
+- 2026-12-07 未測定だった2件を測った。
+  - 途中でファイルが変わるフォルダ：変わったターンだけ、変わった場所の手前のチェックポイントから読み直しになった。最後のファイルなら +5.8K トークン（14.6 s）、最初のファイルなら全体の 16K（31 s）。次のターンからは元に戻った。変更はしていない。
+  - アプリの画面から（0.9.253、コードモード）：再利用の形はテストと同じだった（12.6〜13.5K を再利用、ソースを送らないターンと絞るターンだけ読み直し、SSD から 0.44 s で復元）。
+  - コードモードでは、質問でない依頼は「おまかせ」に回る。今回は2件で、そのうち「エラー」を含む質問1件も含まれる。
+  - アプリでの測定はターン9で止めた。FreeCapture（OCR 4.3 GB と別の llama-server）の起動でスワップが開始＋4GB を超えたため。サーバ自身のピークは 4,248 MB。
+- 2026-12-07 実装10：コードモードで疑問形の文はおまかせに回さない（アプリ 961f5ae）。保存済み191件で変わるのは今回の2件のみ。パッケージ化は未実施。
+- 2026-12-07 0.9.254 を入れ、アプリで2件を再確認：どちらもモデルが答えた（おまかせに回らない）。pcache の旧10ファイル（7.1 GB）は読まれていない（未処置）。
+- 2026-12-07 公開：アプリ rem5-qwen4 を push、rem5-serve を公開（リリースにバイナリ）、llama.cpp をフォーク。rem5 ブランチは workflow 権限がなく拒否され未 push。作者メールを noreply に書き換え（IDの対応は報告に）。
+- 2026-12-07 掘りリスト候補1：GPU の温めで取り戻せるのは 6〜16 ms（別プロセスでは逆効果）。大きいのは要求前の状態保存（11〜90 ms）と切り替え時の SSD 読み込み（0.1〜0.6 s）。変更なし、次の手を相談。
+- 2026-12-07 掘りリスト候補1の続き（状態読みの一括化）：すでに一括だった。バッファ使い回し・並列コピーとも効かず、戻した。
+- 2026-12-07 掘りリスト候補2〜5：どれも既定化に値する改善なし（2：既定 g2 が最速、3：消せる変換なし、4：Qwen4 では該当カーネルが動かない、5：区切り方で ±1%）。コード変更は全部戻した。アプリのビルドキャッシュ除去（82c56b9）を push。0.9.249 は 0.9.248 の後継ではない（コミットにないコードから作られた）と確認。
+- 2026-12-07 短いプロンプトの内訳：32 トークン未満は MoE がトークンごとにエキスパートを読み直す経路（16 トークンで 1層 56 個のところ 128 回読む）。まとめる経路を 8 トークンから使うと 9〜31 トークンが 12〜40% 速く、続きの会話の TTFT が最大 28% 短縮、精度は目安の内。既定化（REM5_MMID_MIN 32→8）の判断待ち。サーバの残りの差は末尾 4 トークンの分割（1要求 40〜50 ms）。
+- 2026-12-07 0.9.249：頼っている機能はないとの回答。Saluki への退避先としてだけ扱い、README の戻し方に注記。
+- 2026-12-07 pcache：90 GB あった（読めないファイルが上限の計算外で溜まる）。読めない 117 ファイル 69 GiB をゴミ箱へ。README の 0.9.249 表記を修正（a4a55d2e2）。
+- 2026-12-07 ② Looped Qwen4：入手先と M5 での組み込み方、評価計画を報告に書いた。作者の監査では差は 0〜2 ポイント。ダウンロードの判断待ち。
+- 2026-12-07 rem5 phase2：pcache 旧ファイル 117 個（69 GiB）を完全削除（ゴミ箱の他は触らず）。② 入手物をサイズと sha256 で確認（Titus 22.8 MB＝loop/、Strata Loop 0.15 GB は別設計）。② Titus 版を M5 に実装（ブランチ rem5-loop）：作者の式と誤差 10⁻⁷、PPL T1 2.958／T3 2.961、生成 31.9→20.9（T2）→17.8（T3）tok/s。末尾 4 トークン分割の修正（34a65b896、既定は無効）：続きのターン −10%、既定化の判断待ち。① 相別温度の盲検：差なし（B7・A5・引き分け28、p=0.77）、空回答が増える（A7・B11）、本人用の盲検ページあり。workflow スコープの見張りを再設定。
+- 2026-12-07 19:20 workflow スコープが付いたので rem5（52 コミット、末尾 34a65b896）と rem5-loop（c3e558e6a）を jc58fwv8ds-hash/llama.cpp に push。作者・コミッタは全て noreply。② ふるい用の T=3 回答を生成中（T=1 は再実行が要る）。
+- 2026-12-07 19:42 末尾 4 トークン分割の修正を既定で有効に（cce5a8d21、REM5_CKPT_CAPTURE=0 で無効）。install.sh で ~/rem5-serve に入れ直し、fork の rem5 に push。App は次のサーバー再起動から。
+- 2026-12-07 ② ふるい（T=1 対 T=3、heretic 9B、両方の並び）：T=1 9・T=3 7・引き分け 24（p=0.80）、差なし。T=3 は 0.59 倍の速さで上限当たりも多い（8 対 3）。計画どおり 4 の本試験はせず、T=3 は既定化の候補にしない。末尾 4 トークン分割の既定有効は実機で確認（capcheck 一致、=0 で無効）。
+- 2026-12-08 スワップと速度の切り分け：② T=1 と同じ生成を課題ごとに記録。平常時は序盤・後半とも 31.9 tok/s（同じ課題のやり直しも同じ）、フットプリント 2.0〜2.4 GB で頭打ち。07:11〜07:20 だけ外の仕事（SSH 経由の whisper-cli／Python）でスワップ 9.4 GB・最悪 14.1 tok/s。後半で落ちていないので速度目的では掘らない。
+- 2026-12-08 Saluki 引退に伴う棚卸し（申し送り handover-splash-restructure-20261208.md）。作業1（rem5 の splash 経路）：REM5_* 約70個を全数調査したが、Saluki 専用で安全に切り分けられる部分は見つからず（ANE/GDN/MM_I8/MV_EXT/RS_SEQ/MTP 系は qwen4exp.cpp に直結、HALVES 系は qwen35.cpp と共有、T32/T32S 系はアーキテクチャでなく IQ2_XXS/IQ2_S 量子化型でゲート、FA_GQA は要検証）。コード変更なし、BLOCKED として報告書に追記。作業2（Factory 構造）：saluki/splash 言及の残件はすべて過去の実測コメントか汎用インフラで矛盾なし。purpose-models.json はリポジトリ側・App 側とも掃除済みと一致。PurposeModelTests.swift が削除済みの codeRefusalFallback を前提にしていた食い違いを1件修正。swift build/test は通過（既存の無関係なフレーキーテスト1件を除く）。report-rem5-qwen-phase2-20261206.md に新節を追記。

@@ -1,0 +1,98 @@
+[
+ {
+  "q": 1,
+  "task": 1,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 2,
+  "task": 2,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 3,
+  "task": 4,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 4,
+  "task": 5,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 5,
+  "task": 6,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 6,
+  "task": 9,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 7,
+  "task": 10,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 8,
+  "task": 18,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 9,
+  "task": 19,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 10,
+  "task": 20,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 11,
+  "task": 21,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 12,
+  "task": 25,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 13,
+  "task": 33,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 14,
+  "task": 34,
+  "left": "B",
+  "right": "A"
+ },
+ {
+  "q": 15,
+  "task": 37,
+  "left": "A",
+  "right": "B"
+ },
+ {
+  "q": 16,
+  "task": 39,
+  "left": "B",
+  "right": "A"
+ }
+]

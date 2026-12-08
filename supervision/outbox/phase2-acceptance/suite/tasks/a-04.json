@@ -1,0 +1,29 @@
+{
+ "id": "a-04",
+ "size": "small",
+ "category": "feature",
+ "multiFile": false,
+ "unfamiliar": true,
+ "objective": "記事のスラッグに記号が残ってしまいます(「Hello World!」が「hello-world!」になる)。英数字以外の空白や記号はハイフンにして、ハイフンが続くときは1つにまとめ、先頭と末尾にはハイフンを付けないでください。",
+ "initialFiles": {
+  "Package.swift": "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n    name: \"Blog\",\n    targets: [\n        .target(name: \"Blog\"),\n        .testTarget(name: \"BlogTests\", dependencies: [\"Blog\"])\n    ]\n)\n",
+  "Sources/Blog/Slug.swift": "import Foundation\n\n/// 記事の題名から、URL に使う短い名前(スラッグ)を作る。\npublic enum Slug {\n    /// 英数字は小文字に、空白はハイフンに。例: \"Hello World\" -> \"hello-world\"\n    public static func make(_ title: String) -> String {\n        title.lowercased().replacingOccurrences(of: \" \", with: \"-\")\n    }\n}\n",
+  "Tests/BlogTests/SlugAcceptanceTests.swift": "import Testing\n@testable import Blog\n\n@Test func dropsSymbols() {\n    #expect(Slug.make(\"Hello World!\") == \"hello-world\")\n    #expect(Slug.make(\"Swift 6\") == \"swift-6\")\n}\n"
+ },
+ "protectedTests": [
+  "Tests/BlogTests/SlugAcceptanceTests.swift"
+ ],
+ "maxEdits": 3,
+ "maxLines": 20,
+ "reference": {
+  "Sources/Blog/Slug.swift": "/// 記事の題名から、URL に使う短い名前(スラッグ)を作る。\npublic enum Slug {\n    /// 英数字は小文字に、それ以外(空白・記号)が続く所はハイフン1つに。先頭と末尾のハイフンは付けない。\n    /// 例: \"Hello, World!\" -> \"hello-world\"\n    public static func make(_ title: String) -> String {\n        var out = \"\", pendingDash = false\n        for ch in title.lowercased() {\n            if ch.isASCII && (ch.isLetter || ch.isNumber) {\n                if pendingDash && !out.isEmpty { out.append(\"-\") }\n                out.append(ch); pendingDash = false\n            } else {\n                pendingDash = true\n            }\n        }\n        return out\n    }\n}\n"
+ },
+ "holdoutTests": {
+  "Tests/BlogTests/SlugHoldoutTests.swift": "import Testing\n@testable import Blog\n\n/// 続く記号と空白は1つのハイフン。\n@Test func runsCollapse() {\n    #expect(Slug.make(\"Hello,  World!\") == \"hello-world\")\n    #expect(Slug.make(\"--a--b--\") == \"a-b\")\n}\n@Test func empty() { #expect(Slug.make(\"\") == \"\") }\n"
+ },
+ "plausibleWrong": {
+  "Sources/Blog/Slug.swift": "import Foundation\n\n/// 記事の題名から、URL に使う短い名前(スラッグ)を作る。\npublic enum Slug {\n    /// 英数字は小文字に、それ以外はハイフンに。先頭と末尾のハイフンは付けない。\n    public static func make(_ title: String) -> String {\n        let mapped = title.lowercased().map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? String($0) : \"-\" }.joined()\n        return mapped.trimmingCharacters(in: CharacterSet(charactersIn: \"-\"))\n    }\n}\n"
+ },
+ "origin": "ブログの記事 URL",
+ "rationale": "見えるテストは記号1つと空白1つ。隠しテストは続く記号(まとめるか)と空文字を確かめる。"
+}

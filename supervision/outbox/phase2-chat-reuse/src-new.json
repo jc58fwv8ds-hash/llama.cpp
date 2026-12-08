@@ -1,0 +1,134 @@
+[
+  {
+    "answer" : "## パイロットの全体構成\n\nパイロット（`HarnessKernelPilot`）は macOS 向けの CLI エントリポイントで、`@main` の `main()` が引数の最初のフラグを見てサブコマンドに振り分けるディスパッチャとして機能しています。デフォルトの引数なしモードでは、フィクスチャパッケージに対するモデル生成・編集・検証のrepairループを直接実行します。\n\n---\n\n### 依存ライブラリ\n\nパイロットは5つの内部ライブラリにまたがってimportしています。\n\n- **HarnessCore** — ドメイン型（`KernelPlan`, `Verification",
+    "strategy" : "allAvailable",
+    "files" : 13,
+    "prompt_ms" : 23823.049999999999,
+    "seconds" : 47.379026889801025,
+    "source_chars" : 48000,
+    "cached" : 0,
+    "read" : 13592,
+    "turn" : 0
+  },
+  {
+    "files" : 13,
+    "read" : 1800,
+    "turn" : 1,
+    "prompt_ms" : 3937.4169999999999,
+    "source_chars" : 48000,
+    "seconds" : 16.090928077697754,
+    "strategy" : "allAvailable",
+    "answer" : "パイロットの検証まわりは、ベースライン確認→編集→ビルド\/テスト→独立評価→必要ならロールバック、の順で進みます。\n\nまずパイロット本体では、フィクスチャをコピーしてベースライン検証（ビルド成功・テスト失敗）を確認してから、モデルにソースを編集させ、`RecordedProjectValidationService` でビルドとテストを実行します。テストが通っても即完了ではなく、`RepairAcceptanceEvaluator` が受け入れ契約と照合し、レビューシナリオならさらにレビューアームを通します。\n\nカナリー系では、編集後に `DogfoodCanaryBuildGate` が x",
+    "cached" : 12578
+  },
+  {
+    "answer" : "接続ソースの抜粋には `SuiteTaskRunner.swift` は含まれていません。見えているのは `HarnessKernelPilot.swift` のディスパッチ内で `--suite-` プレフィックスのフラグに一致すると `SuiteCommand.run(arguments)` を呼ぶ箇所だけで、`SuiteCommand` の実装自体も抜粋にありません。\n\nファイル名から「スイートタスクランナー」と推測はできますが、抜粋だけだと `SuiteCommand` の中身や `SuiteTaskRunner` の役割を確定できません。表示されていないファイルなので、存在しないとは",
+    "turn" : 2,
+    "source_chars" : 48000,
+    "read" : 1462,
+    "files" : 13,
+    "seconds" : 7.654433012008667,
+    "cached" : 13342,
+    "prompt_ms" : 2808.7829999999999,
+    "strategy" : "allAvailable"
+  },
+  {
+    "strategy" : "allAvailable",
+    "files" : 13,
+    "turn" : 3,
+    "answer" : "読めたソースに目立つのは3点です。\n\n**1. エラー型の不統一**\n\n`BatchCanaryRunner` は `TaskOrchestrator.Failure` を使い、`BatchRecoveryCommand` は自前の `Failure.arguments`、`DogfoodCanaryRunner` は `Failure.arguments \/ unsafeRoot \/ unsafeDiff \/ buildFailed`、`CanaryBootstrapExporter` は `Failure.scope \/ unverified \/ invalidEvidence` と、コマ",
+    "cached" : 13761,
+    "read" : 1241,
+    "prompt_ms" : 2233.2280000000001,
+    "seconds" : 20.623942971229553,
+    "source_chars" : 48000
+  },
+  {
+    "turn" : 4,
+    "strategy" : "omittedForResponseRevision",
+    "read" : 3028,
+    "source_chars" : 0,
+    "cached" : 599,
+    "prompt_ms" : 6076.4679999999998,
+    "seconds" : 11.836977005004883,
+    "answer" : "エラー処理に3点あります。\n\n**1. エラー型の不統一** — コマンドごとに失敗型が独立していて、ディスパッチャ側は `String(describing:)` で文字列に落としているので、失敗の種類を構造的に振り分けられない。\n\n**2. ロールバック失敗の区別できない** — `BatchRequirementFinalizeCommand` のロールバック結果を `try?` で判定しているため、部分的失敗と完全失敗を区別できない。\n\n**3. タイムアウト後の子プロセス残留** — `DogfoodCanaryBuildGate` は SIGTERM → 5秒待ちで `throw`",
+    "files" : 0
+  },
+  {
+    "strategy" : "allAvailable",
+    "seconds" : 9.0254499912261963,
+    "files" : 13,
+    "read" : 1899,
+    "source_chars" : 48000,
+    "cached" : 13950,
+    "prompt_ms" : 4364.21,
+    "turn" : 5,
+    "answer" : "接続ソースの抜粋には `ProjectTaskVerification` の実装は含まれていません。見えているのは `HarnessKernelPilot.swift` のディスパッチ内で `--check-package` フラグに一致すると `ProjectTaskVerification.check(arguments:)` を呼ぶ箇所だけで、`check` の中身自体は抜粋にありません。\n\n名前と呼び出し引数から「パッケージの検証コマンド」と推測はできますが、読めた範囲では検証手順を答えられる状態にありません。`SuiteTaskRunner.swift` と同じく、ソースに追加で接続"
+  },
+  {
+    "strategy" : "allAvailable",
+    "seconds" : 10.804893970489502,
+    "cached" : 14771,
+    "answer" : "読めたソースの中で、テストが書きやすいのは引数の検証と分岐のロジックが純粋関数に近くて、外部プロセスやファイルシステムに依存していない箇所です。\n\nまず `ClarifyStage.answers(in:)` が第一候補です。モデルの応答テキストをパースして番号と答えを対応づけるロジックで、入出力が文字列→辞書だけなので、番号の重複・欠番・全角コロンなどエッジケースを素早く網羅できます。\n\n次に `DogfoodCanaryBuildGate` のタイムアウト後の子プロセス残留は、テストというより修正を先に入れるべき箇所です。SIGTERM 5秒待ちの後に生存確認と SIGKILL を挟む変更",
+    "turn" : 6,
+    "source_chars" : 48000,
+    "read" : 1258,
+    "prompt_ms" : 2296.6860000000001,
+    "files" : 13
+  },
+  {
+    "cached" : 599,
+    "prompt_ms" : 9193.643,
+    "seconds" : 14.099542021751404,
+    "source_chars" : 4686,
+    "read" : 5317,
+    "files" : 1,
+    "answer" : "読めたソースの範囲では、両者の直接の関係は確認できません。\n\n`ClarifyStage` は全文見えていて、ビルド前に依頼とコードの解釈が分かれる点をモデルに挙げさせ、回答を問いに紐づける役割です。`SuiteCommand` は `HarnessKernelPilot` のディスパッチで `--suite-` フラグに一致すると `SuiteCommand.run(arguments)` を呼ぶ箇所しか見えておらず、中身は抜粋にありません。\n\n`SuiteCommand` の内部で `ClarifyStage.clarify` を呼んでいるかどうかは、読めた範囲では確かめられません。`Su",
+    "turn" : 7,
+    "strategy" : "focused"
+  },
+  {
+    "answer" : "パイロットは macOS 向けの CLI で、`HarnessKernelPilot` が引数のフラグを見てサブコマンドに振り分けるディスパッチャです。カナリー系（限定的な編集とビルド検証）、検証・要求ゲート系、バッチ復旧系などのコマンド群が `dogfood-candidate` ディレクトリに対して動きます。\n\n検証の流れは、ベースライン確認→編集→ビルド\/テスト→独立評価→必要ならロールバックです。カナリー系では `DogfoodCanaryBuildGate` が xcodebuild を120秒タイムアウト付きで実行し、失敗時は `editor.revert` で元に戻します。要求ゲ",
+    "read" : 1605,
+    "seconds" : 15.530850052833557,
+    "prompt_ms" : 3408.7730000000001,
+    "files" : 13,
+    "source_chars" : 48000,
+    "turn" : 8,
+    "strategy" : "allAvailable",
+    "cached" : 14936
+  },
+  {
+    "turn" : 9,
+    "source_chars" : 48000,
+    "answer" : "「パイロット」です。会話の最初に、この道具は「パイロット」と呼ぶと指定されました。",
+    "prompt_ms" : 5230.6480000000001,
+    "seconds" : 5.9934279918670654,
+    "strategy" : "allAvailable",
+    "cached" : 12578,
+    "files" : 13,
+    "read" : 3040
+  },
+  {
+    "seconds" : 8.3253500461578369,
+    "prompt_ms" : 2107.1089999999999,
+    "source_chars" : 48000,
+    "cached" : 14517,
+    "read" : 1171,
+    "files" : 13,
+    "turn" : 10,
+    "strategy" : "allAvailable",
+    "answer" : "`SuiteTaskRunner.swift` の実装は接続ソースの抜粋に含まれておらず、中身は未確認です。\n\n改善案を一つ挙げるなら、`SuiteCommand` のディスパッチ部分に戻って、`--suite-` フラグの引数検証を先に切り出すことです。前の案では `SuiteCommand.run(arguments)` に丸投げしていて、引数の数や形式の不正が `run` の内部でしか判別できないと推測していましたが、`SuiteTaskRunner.swift` を読めればその構造が確かめられます。ディスパッチ側で引数の妥当性を先に検査すれば、不正な呼び出しが `run` の内部処理ま"
+  },
+  {
+    "strategy" : "allAvailable",
+    "prompt_ms" : 2351.4639999999999,
+    "seconds" : 14.81919002532959,
+    "turn" : 11,
+    "answer" : "会話で挙がった改善案を優先順に3つにします。\n\n**1. ビルドゲートのタイムアウト修正**\n`DogfoodCanaryBuildGate` は120秒で SIGTERM を送り5秒待って `throw` するだけで、xcodebuild が SIGTERM を無視している場合に子プロセスの生存確認をしていません。5秒待った後に `terminationStatus` を確認し、まだ生存していれば SIGKILL を送る修正にします。影響範囲が1ファイルで変更が小さく、裏でプロセスが残り続ける実害が読めたコードから直接確認できるので最優先にします。\n\n**2. 失敗型の共通化**\nコマンドご",
+    "source_chars" : 48000,
+    "cached" : 14584,
+    "files" : 13,
+    "read" : 1341
+  }
+]

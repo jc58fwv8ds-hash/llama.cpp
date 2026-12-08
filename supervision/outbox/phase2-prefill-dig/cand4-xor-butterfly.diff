@@ -1,0 +1,38 @@
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_common.metal b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+index 1a96c6f7e..745efd983 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_common.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_common.metal
+@@ -370,24 +370,25 @@ kernel void kernel_flash_attn_ext_vec(
+                             // [ 8 .. 15] -> [ 8]
+                             // [16 .. 23] -> [16]
+                             // [24 .. 31] -> [24]
++                            // rem5: a butterfly (shuffle_xor) leaves the group's sum in every lane of the group, so no
++                            // broadcast from lane NL*ty is needed: a shuffle with a computed lane is ~17 instructions on M5,
++                            // a fixed one 1 (2026-12-07). The first lane adds in the same order as the shuffle_down reduction
++                            // did and its partners add the same pairs (a+b = b+a exactly): the result is bit-identical.
+                             if (NE <= 1) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc], 16);
++                                mqk[qq][cc] += simd_shuffle_xor(mqk[qq][cc], 16);
+                             }
+                             if (NE <= 2) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  8);
++                                mqk[qq][cc] += simd_shuffle_xor(mqk[qq][cc],  8);
+                             }
+                             if (NE <= 4) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  4);
++                                mqk[qq][cc] += simd_shuffle_xor(mqk[qq][cc],  4);
+                             }
+                             if (NE <= 8) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  2);
++                                mqk[qq][cc] += simd_shuffle_xor(mqk[qq][cc],  2);
+                             }
+                             if (NE <= 16) {
+-                                mqk[qq][cc] += simd_shuffle_down(mqk[qq][cc],  1);
++                                mqk[qq][cc] += simd_shuffle_xor(mqk[qq][cc],  1);
+                             }
+-
+-                            // broadcast
+-                            mqk[qq][cc] = simd_shuffle(mqk[qq][cc], NL*ty);
+                         }
+                     }
+                 }
