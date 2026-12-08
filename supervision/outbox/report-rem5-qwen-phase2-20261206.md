@@ -1284,3 +1284,37 @@
 ### 仕上げ
 
 - 両リポジトリでコミット・push を行う（申し送りの指示どおり、著者は noreply の既存設定のまま）。llama.cpp-upstream はコード変更なし（本報告・progress の追記のみ）。local-factory-for-mac はテスト1件の修正。
+
+## REM5_T32/T32S の削除と REM5_FA_GQA の検証・削除（12-08、コミット 29228d4）
+
+前節（12-08 棚卸し）で挙げた2つの人の判断が要る項目について、ご判断を受けて両方削除した（~/Tools/llama.cpp-upstream、branch rem5、コミット 29228d4）。
+
+### 作業1：REM5_T32/T32S（IQ2_XXS/IQ2_S 量子化パス）の削除
+
+- 対象7ファイル（ggml-metal-context.m, ggml-metal-device.h/.m, ggml-metal-impl.h, ggml-metal-ops.cpp/.h, kernels/mul_mm.metal）から T32, T32_DEBUG, T32_MV_NSG, T32I8系, T32MX, T32MO, T32RC, T32S に関するコード・カーネル・分岐を除去。`git grep` で repo 全体（supervision の履歴記録を除く）に該当識別子の残存ゼロを確認。
+- G4パイロット報告書（report-g4-iq2s-20261204.md）は歴史記録として変更なし。
+
+### 作業2：REM5_FA_GQA の検証と削除
+
+- 前節で「要検証」としたとおり、実際の Qwen4-35B-A3B GGUF（`~/Models/qwen4-35b-a3b-uncensored/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf`、アーキテクチャ qwen4exp）の hparams を読んだ（numpy が入っていなかったため GGUF ヘッダを直接パースする短いスクリプトで読み出し）：
+  - `block_count=41`、`recurrent_layers` から実際に attention を持つ層（SSM でない層）は idx 3, 7, 11, ..., 39, 40 の 11 層だけ。
+  - その全層で `attention.compress_ratios == 4`（0 の層はゼロ）。つまり全 attention 層が QSA（インデクサによるブロック選別のスパース注意）経路を使い、「密な（スパースでない）フルアテンション」の層は実機にそもそも存在しない。
+  - `head_count=16`、`head_count_kv=2`（GQA 比 8、REM5_FA_GQA=2 の割り切り条件自体は満たすが、以下の理由で無関係）。
+  - コードを辿って追加確認：QSA 経路は `build_attn_mha`（src/llama-graph.cpp:3110）に `top_k`（= inp_kpool->n_sel、非0）を渡し、`ggml_flash_attn_ext_set_n_kv_max()` で op に埋め込まれる。`rem5_fa_gqa_impl()`（旧 ggml-metal-ops.cpp:3943）は `ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) > 0` の時点で無条件に 0 を返す。したがって QSA である限り、head_dim や GQA 比の条件を見る前に必ず除外される。
+  - 結論：REM5_FA_GQA の密アテンション経路は、この実機 GGUF の構造（全 attention 層が QSA 固定）により**絶対に発火しない**ことが確定した。削除した。
+- 削除範囲：`rem5_fa_gqa_want/var/qb`, `qb_is64`, `rem5_fa_gqa_impl/rem5_fa_gqa`, `ggml_metal_op_flash_attn_ext_extra_qh`（ggml-metal-ops.cpp/.h、呼び出し元の ggml-metal.cpp）、Metal カーネル `kernel_rem5_fa_qh` と `kernel_rem5_fa_tensor_g`（テンプレート特化6種を含む、kernels/fa_tensor.metal）。
+- 同じファイルにある `REM5_FA_LOG`（use_tensor か simdgroup かのログ、ggml-metal-ops.cpp:3744 付近）と `FC_FLASH_ATTN_EXT_TENSOR` 関数定数（通常の tensor カーネルが使う共有定義、ggml-metal-impl.h / ggml-metal-device.cpp）は FA_GQA 専用ではなく他経路と共有のため残した。
+
+### 裏取り（作業1・2共通、ご指示どおりまとめて実施）
+
+- ビルド：`cmake --build build-m5 --target llama-server llama-cli llama-perplexity llama-bench` エラーなし（既存の k_snap 初期化警告1件のみ、本件と無関係）。
+- 精度（llama-perplexity、`-c 1024 -b 1024 -ub 8 --chunks 4 -fa on -lm none`、KL-divergence）：削除後を基準ロジットに保存し、`git stash` で元の d967c82c0（T32・FA_GQA 両方残存）に戻して比較。
+  - PPL 削除前 5.594800、削除後 5.594800（同値）。
+  - KLD 最大 4.9e-5（浮動小数ノイズ級）、Same top p 100.000%。
+- 速さ（llama-bench、`-p 0 -n 128 -fa 1 -r 3`）：削除前 tg128 = 32.90 ± 0.36 tok/s、削除後 33.01 ± 0.18 tok/s（誤差内で同等）。
+- `git stash pop` で削除後コードに戻し再ビルド、`ctest` 71件中6件失敗（test-tokenizers-ggml-vocabs, test-generate-models, test-llama-context[Not Run], test-jinja-py, test-conversion-fp8, test-quant-type-selection）。いずれも削除前の d967c82c0 でも同一に失敗する既存の無関係な失敗（LFS 未取得の vocab ファイル、python 環境依存、既存スナップショット不一致）で、削除による新規失敗はなし。
+
+### 仕上げ
+
+- 既定オンの集合（REM5_Q8MV_NSG=-1、FA_SPARSE_MAXQ=8、CB_CHUNK=256、ANE共有エキスパート＋z投影、IDX_DIRECT、output.weight Q5_K再構築、MMID_MIN=8、CKPT_CAPTURE）は変更なし。
+- コミット 29228d4（rem5 ブランチ）。fork（jc58fwv8ds-hash/llama.cpp.git）へ push 済み。
