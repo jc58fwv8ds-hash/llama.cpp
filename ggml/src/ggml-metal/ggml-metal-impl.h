@@ -575,19 +575,6 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv_ext;
 
-// appllama T32 layout of iq2_xxs weights (rewritten in place, same size): rows in tiles of 32; per tile and 256-weight
-// block b: 8 x [32 rows x 8 bytes] (grid indices, signs/scale word of each 32-weight sub-block), then [32 rows x 2 bytes] d.
-// src0 points at the tile of the view's first row; b0 = the view's first block (a K slice); tile_bytes = 32*nb01.
-typedef struct {
-    int32_t  K;          // weights per row in the view
-    int32_t  M;          // rows in the view
-    int32_t  N;          // tokens
-    int32_t  b0;         // first block of the view in the full row
-    uint64_t tile_bytes; // bytes per 32-row tile (32*nb01 of the full tensor)
-    uint64_t nb11;       // src1 token stride (bytes)
-    uint64_t nb1;        // dst token stride (bytes)
-} ggml_metal_kargs_appl_t32;
-
 typedef struct {
     int32_t  ne10;
     int32_t  ne11;  // n_expert_used (bcast)
