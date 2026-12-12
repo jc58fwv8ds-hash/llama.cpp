@@ -56,6 +56,20 @@ int main(int argc, char ** argv) {
     // warm run without profiling
     { common_batch b = common_batch_get_one(ctx, tokens); llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()); }
     llama_memory_clear(llama_get_memory(ctx), true);
+    // REM5_OPPROF_DEPTH=N: fill N tokens of prior context first (unprofiled, chunked like a real prefill), so the
+    // profiled ubatch below runs at that depth instead of position 0 (attention cost grows with depth).
+    if (const char * e = getenv("REM5_OPPROF_DEPTH")) {
+        int depth = atoi(e);
+        std::vector<llama_token> filler(params.n_batch);
+        for (auto & t : filler) t = tokens[0];
+        for (int done = 0; done < depth; ) {
+            int n = std::min(depth - done, params.n_batch);
+            common_batch b = common_batch_get_one(ctx, filler.data(), n);
+            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
+            done += n;
+        }
+        llama_synchronize(ctx);
+    }
     st.active = true;
     st.last = std::chrono::steady_clock::now();
     auto t0 = st.last;
