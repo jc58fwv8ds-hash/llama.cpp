@@ -43,7 +43,10 @@ log() { echo "serve: $*" >&2; }
 footprint_mb() { footprint -p "$1" -f bytes 2>/dev/null | sed -n -E 's/.*Footprint: ([0-9]+) B.*/\1/p' | awk '{ printf "%d", $1 / 1048576 }'; }
 swap_mb() { sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9.]+)M.*/\1/' | cut -d. -f1; }
 healthy() { curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '^200$'; }
-port_in_use() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
+# `lsof -i` (2026-12-25): a kernel-level, non-killable `U`-state hang of `lsof -i` itself on this Mac took the
+# whole server down here (the start that calls this never returned). `nc -z` checks the same thing (something is
+# listening on the port) by trying to connect, bounded by its own `-w` timeout, no `lsof` involved either way.
+port_in_use() { nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1; }
 
 # Other large models that would not fit beside this one. Their owners stop them (Local Factory's coordinator stops its own
 # Backburner/Strata before starting this server); this script never stops a program it did not start.
@@ -83,7 +86,20 @@ run() {
     local args=(-m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias qwen4-rem5
                 -c "$CTX" -np 1 -fa on
                 --cache-ram 1024
-                --cache-disk "$CACHE_DIR" --cache-disk-size "$CACHE_DISK_MIB" --checkpoint-every 4096)
+                --cache-disk "$CACHE_DIR" --cache-disk-size "$CACHE_DISK_MIB" --checkpoint-every 4096
+                # MTP (2026-12-14, ~/rem5-decode-mtp-report-20261214.md): this checkpoint ships exactly one trained
+                # nextn layer, not a chain of heads, so draft length 1 (not llama.cpp's own default of 3) is the
+                # measured optimum - +26% decode median across 8 prompts, 98.2% top-1 agreement with the
+                # non-speculative baseline. No separate draft model or extra VRAM; the head is already in this gguf.
+                # ngram-simple (2026-12-14, ~/rem5-isa-dig-report-20261214.md §6): MTP alone can't reach the verify
+                # batch size (N>=16-32) where this model's q8_0 shape starts winning on the Neural Accelerator -
+                # chaining the single MTP head past length 1 collapses acceptance even on repetitive text. Stacking
+                # a non-neural n-gram drafter (llama.cpp defaults: n=12, m=48) costs nothing when it finds no match
+                # (falls back to plain MTP, N=2, no NA) and is 5.6x faster on repetition-heavy edits when it does
+                # (confirmed via disassembly: kernel_appl_sx16_q8_0_4_r1/r2 actually dispatch with MXU instructions
+                # 5697/5698). Accuracy gate: 97.2% top-1 / 0.026 nats KLD vs the non-speculative baseline (down from
+                # MTP-alone's 98.2%/0.011, accepted at this level same as the PLE weight change below).
+                --spec-type draft-mtp,ngram-simple --spec-draft-n-max 1)
     [ -n "$MMPROJ" ] && args+=(--mmproj "$MMPROJ")
 
     log "$(cat "$HERE/VERSION" 2>/dev/null || echo 'version unknown'); port $PORT, ctx $CTX; guard: server footprint over ${MEM_LIMIT_MB} MB (swap now $(swap_mb) MB)"
