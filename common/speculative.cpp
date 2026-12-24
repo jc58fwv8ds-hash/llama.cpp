@@ -14,14 +14,21 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <random>
+#include <vector>
 #include <cinttypes>
+#if defined(__APPLE__)
+#include <Accelerate/Accelerate.h> // rem5: draft-medusa2's small head matmuls (cblas_sgemv)
+#endif
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -1561,6 +1568,94 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
+// rem5: extra independent (Medusa-style, non-chained) heads that read the SAME h_nextn
+// feature draft-mtp already computes for anchor+1, predicting anchor+2 and anchor+3 directly --
+// no extra target forward pass, no separate draft context. Opt-in via REM5_MTP_EXTRA_HEADS=1
+// (default off, so existing draft-mtp behavior is unchanged unless explicitly enabled).
+// Correctness note: a wrong guess here only costs a missed accept, same as any other drafter --
+// the target always verifies every proposed token, so this cannot emit a token the target did
+// not itself choose.
+namespace rem5_mtp_extra_heads {
+    constexpr int32_t N_EMBD_HC = 8192;
+    constexpr int32_t N_EMBD    = 2048;
+    constexpr int32_t N_OFFSETS = 2; // predicts anchor+2 and anchor+3
+
+    struct head_weights {
+        std::vector<float> down; // [N_EMBD, N_EMBD_HC] row-major
+        std::vector<float> up;   // [N_EMBD, N_EMBD] row-major
+        std::vector<float> norm; // [N_EMBD]
+    };
+
+    inline bool read_floats(const std::string & path, std::vector<float> & out, size_t n_expected) {
+        FILE * f = fopen(path.c_str(), "rb");
+        if (!f) { SPC_ERR("mtp-extra-heads: cannot open %s\n", path.c_str()); return false; }
+        out.resize(n_expected);
+        const size_t n_read = fread(out.data(), sizeof(float), n_expected, f);
+        fclose(f);
+        if (n_read != n_expected) {
+            SPC_ERR("mtp-extra-heads: %s: expected %zu floats, read %zu\n", path.c_str(), n_expected, n_read);
+            return false;
+        }
+        return true;
+    }
+
+    // hidden = rmsnorm(up @ silu(down @ feat)); logits = output_head @ hidden; returns argmax token.
+    // h0/h1/logits are caller-owned scratch buffers (sized once, reused every call) to avoid
+    // heap allocation on the hot path -- logits especially (n_vocab floats) is not cheap to
+    // allocate fresh every round.
+    inline llama_token run_head(const head_weights & w, const std::vector<float> & output_head,
+                                 int64_t n_vocab, const float * feat,
+                                 std::vector<float> & h0, std::vector<float> & h1, std::vector<float> & logits) {
+        h0.resize(N_EMBD); h1.resize(N_EMBD); logits.resize((size_t) n_vocab);
+
+#if defined(__APPLE__)
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, N_EMBD, N_EMBD_HC, 1.0f, w.down.data(), N_EMBD_HC, feat, 1, 0.0f, h0.data(), 1);
+#else
+        for (int32_t o = 0; o < N_EMBD; ++o) {
+            float acc = 0.0f;
+            const float * row = w.down.data() + (size_t) o * N_EMBD_HC;
+            for (int32_t i = 0; i < N_EMBD_HC; ++i) acc += row[i] * feat[i];
+            h0[o] = acc;
+        }
+#endif
+        for (int32_t i = 0; i < N_EMBD; ++i) {
+            const float x = h0[i];
+            h0[i] = x / (1.0f + std::exp(-x)); // SiLU
+        }
+#if defined(__APPLE__)
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, N_EMBD, N_EMBD, 1.0f, w.up.data(), N_EMBD, h0.data(), 1, 0.0f, h1.data(), 1);
+#else
+        for (int32_t o = 0; o < N_EMBD; ++o) {
+            float acc = 0.0f;
+            const float * row = w.up.data() + (size_t) o * N_EMBD;
+            for (int32_t i = 0; i < N_EMBD; ++i) acc += row[i] * h0[i];
+            h1[o] = acc;
+        }
+#endif
+        double ms = 0.0;
+        for (int32_t i = 0; i < N_EMBD; ++i) ms += (double) h1[i] * h1[i];
+        const float rms = (float) std::sqrt(ms / N_EMBD + 1e-6);
+        for (int32_t i = 0; i < N_EMBD; ++i) h1[i] = (h1[i] / rms) * w.norm[i];
+
+        llama_token best_id = 0;
+        float best_val = -std::numeric_limits<float>::infinity();
+#if defined(__APPLE__)
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, (int) n_vocab, N_EMBD, 1.0f, output_head.data(), N_EMBD, h1.data(), 1, 0.0f, logits.data(), 1);
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            if (logits[v] > best_val) { best_val = logits[v]; best_id = (llama_token) v; }
+        }
+#else
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            const float * row = output_head.data() + (size_t) v * N_EMBD;
+            float acc = 0.0f;
+            for (int32_t i = 0; i < N_EMBD; ++i) acc += row[i] * h1[i];
+            if (acc > best_val) { best_val = acc; best_id = (llama_token) v; }
+        }
+#endif
+        return best_id;
+    }
+} // namespace rem5_mtp_extra_heads
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -1605,6 +1700,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+
+    // rem5: opt-in (REM5_MTP_EXTRA_HEADS=1) extra independent heads predicting anchor+2/+3 from
+    // the SAME pending_h feature above -- see the rem5_mtp_extra_heads namespace for the math.
+    bool extra_heads_enabled = false;
+    bool extra_heads_loaded  = false;
+    std::array<rem5_mtp_extra_heads::head_weights, rem5_mtp_extra_heads::N_OFFSETS> extra_heads;
+    std::vector<float> extra_heads_output;
+    int64_t extra_heads_n_vocab = 0;
+    // reusable scratch buffers for run_head(), sized once in the ctor
+    std::vector<float> extra_heads_scratch_h0, extra_heads_scratch_h1, extra_heads_scratch_logits;
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -1687,6 +1792,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // (--spec-draft-n-max) while MTP stays at the length that pays for its sequential steps
         if (const char * e = rem5_getenv("REM5_MTP_NMAX")) this->params.n_max = std::min(this->params.n_max, atoi(e));
         this->n_max = this->params.n_max;
+
+        extra_heads_enabled = rem5_getenv("REM5_MTP_EXTRA_HEADS") != nullptr;
+        if (extra_heads_enabled) {
+            using namespace rem5_mtp_extra_heads;
+            extra_heads_n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+            const char * dir = rem5_getenv("REM5_MTP_EXTRA_HEADS_DIR");
+            const std::string base = dir ? dir : (std::string(getenv("HOME") ? getenv("HOME") : "") + "/Tools/dflash-train/medusa-heads");
+            const int offsets[N_OFFSETS] = { 2, 3 };
+            bool ok = true;
+            for (int i = 0; i < N_OFFSETS; ++i) {
+                const std::string pfx = base + "/head" + std::to_string(offsets[i]);
+                ok = ok
+                   && read_floats(pfx + "_down.bin", extra_heads[i].down, (size_t) N_EMBD * N_EMBD_HC)
+                   && read_floats(pfx + "_up.bin",   extra_heads[i].up,   (size_t) N_EMBD * N_EMBD)
+                   && read_floats(pfx + "_norm.bin", extra_heads[i].norm, (size_t) N_EMBD);
+            }
+            ok = ok && read_floats(base + "/output_head.bin", extra_heads_output, (size_t) extra_heads_n_vocab * N_EMBD);
+            extra_heads_loaded = ok;
+            if (!ok) {
+                SPC_ERR("%s", "draft-mtp: REM5_MTP_EXTRA_HEADS set but failed to load extra head weights, disabling\n");
+            } else if (n_embd != N_EMBD_HC) {
+                SPC_ERR("draft-mtp: extra heads expect n_embd_out=%d, model has %d -- disabling\n", N_EMBD_HC, n_embd);
+                extra_heads_loaded = false;
+            } else {
+                SPC_TRC("- loaded extra anchor+2/+3 heads from %s (n_vocab=%lld)\n", base.c_str(), (long long) extra_heads_n_vocab);
+            }
+        }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
@@ -2060,6 +2192,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+
+            // rem5: extend an already-successful draft with 2 more independent, non-chained
+            // guesses (anchor+2, anchor+3) from the SAME pending_h feature used for anchor+1.
+            // Only ever runs when REM5_MTP_EXTRA_HEADS=1 was set and loaded cleanly; a wrong
+            // guess here only costs a missed accept, same as the rest of this drafter's output --
+            // the target still verifies every proposed token.
+            if (extra_heads_loaded && !dp.result->empty()) {
+                using namespace rem5_mtp_extra_heads;
+                for (int i = 0; i < N_OFFSETS; ++i) {
+                    if (params.n_max > 0 && (int32_t) dp.result->size() >= params.n_max) {
+                        break;
+                    }
+                    const llama_token id = run_head(extra_heads[i], extra_heads_output, extra_heads_n_vocab, pending_h[seq_id].data(),
+                            extra_heads_scratch_h0, extra_heads_scratch_h1, extra_heads_scratch_logits);
+                    dp.result->push_back(id);
+                }
+            }
         }
     }
 
@@ -2108,6 +2257,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
 };
+
 
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {

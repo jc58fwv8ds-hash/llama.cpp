@@ -2911,6 +2911,12 @@ static bool appl_mv_ext() {
     return on;
 }
 
+// rem5 (2026-12-14): adding GGML_TYPE_Q8_0 here (it already has a compiled kernel_mul_mv_ext_q8_0_f32_r1_{2..5},
+// kernels/mul_mv.metal, and is already OR'd in alongside this function at the appl_rp/appl_mm16 call sites) was
+// tried against the real MTP verify batch (N=2, attn_qkv_gate/token_embd/output's q8_0): correctness-safe (KLD/top-1
+// unchanged) but no measurable decode speedup (~40.3 vs ~40.0 tok/s, within noise) - the plain small-batch switch's
+// per-ne11 r1ptg that q8_0 already falls into at N=2 is apparently just as fast as this path's "read each weight
+// block once." Not applied; left out rather than merged as a no-op toggle. See ~/rem5-isa-dig-report-20261214.md.
 static bool appl_mv_ext_type(ggml_type t) {
     switch (t) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:

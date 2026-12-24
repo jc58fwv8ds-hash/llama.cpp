@@ -187,6 +187,12 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 
+if (APPLE)
+    # rem5: draft-medusa2's small head matmuls in speculative.cpp use cblas_sgemv (Accelerate)
+    find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+    target_link_libraries(${TARGET} PRIVATE ${ACCELERATE_FRAMEWORK})
+endif()
+
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
